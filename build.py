@@ -22,7 +22,7 @@ import requests
 import hgefs_source as H
 import physics as P
 
-SCHEMA = 1
+SCHEMA = 2
 IN = 1 / 25.4
 MISSING = -32768
 # name: (dtype, size of one count)
@@ -64,24 +64,37 @@ def instant(f, zs):
             "msl": f["msl"], "thk": (f["z"][k5] - f["z"][k10]) / 10}
 
 
-def frames(read, timing, last, zs):
+def timeline(read, gefs, last):
+    """(columns, liquid, flags, complete) every 3 hours: native HGEFS times, and mid-points shaped by the 3-hourly GEFS mean."""
+    columns, liquid, flags, complete = {0: read(0)}, {}, {}, {}
+    for b in range(6, last + 1, 6):
+        a, m = b - 6, b - 3
+        columns[b] = read(b)
+        ok = all(s in gefs for s in (a, m, b))
+        columns[m] = P.midpoint(columns[a], columns[b], {"a": gefs[a], "m": gefs[m], "b": gefs[b]} if ok else None, H.LEVELS)
+        split = {"tp1": gefs[m]["tp3"], "tp6": gefs[m]["tp3"] + gefs[b]["tp3"]} if ok else None
+        liquid[m], liquid[b] = P.three_hour_split(columns[b]["tp"], split)
+        for s in (m, b):
+            flags[s], complete[s] = gefs[s]["flags"] if ok else None, ok
+    return columns, liquid, flags, complete
+
+
+def frames(read, gefs, last, zs):
     """Yield (step, arrays, info) every 3 hours. read(step) returns a native 6-hourly HGEFS time."""
+    columns, liquid, flags, complete = timeline(read, gefs, last)
     total = {k: np.zeros(zs.shape) for k in ("rain", "swe", "sleet", "fzra", "snow", "stick")}
-    a = read(0)
-    for end in range(6, last + 1, 6):
-        b, t = read(end), timing.get(end)
-        for half, liquid in enumerate(P.three_hour_split(b["tp"], t)):
-            r = P.three_hour_step(a, b, half, liquid, zs, H.LEVELS, t)
-            err = np.abs(r["amounts"].sum(0) - liquid).max()
-            if err > 1e-6:
-                raise ValueError(f"types do not add up to the total precipitation (off by {err:.2g} mm)")
-            for k, v in zip(("rain", "swe", "sleet", "fzra", "snow", "stick"), (*r["amounts"], r["snow"], r["stick"])):
-                total[k] += v * IN
-            wet = liquid >= P.WET_3H_MM
-            out = dict(total, **instant(P.mix(a, b, (half + 1) / 2, t), zs),
-                       first=np.where(wet, r["first"] + 1, 0), last=np.where(wet, r["last"] + 1, 0))
-            yield end - 3 + 3 * half, out, {"native": half == 1, "gefs_timing": t is not None}
-        a = b
+    dry = np.zeros(zs.shape)
+    for s in range(3, last + 1, 3):
+        r = P.three_hour_step(columns[s - 3], columns[s], liquid[s], zs, H.LEVELS,
+                              liquid.get(s - 3, dry), liquid.get(s + 3, dry), flags[s])
+        err = np.abs(r["amounts"].sum(0) - liquid[s]).max()
+        if err > 1e-6:
+            raise ValueError(f"types do not add up to the total precipitation (off by {err:.2g} mm)")
+        for k, v in zip(("rain", "swe", "sleet", "fzra", "snow", "stick"), (*r["amounts"], r["snow"], r["stick"])):
+            total[k] += v * IN
+        wet = liquid[s] >= P.WET_3H_MM
+        out = dict(total, **instant(columns[s], zs), first=np.where(wet, r["first"] + 1, 0), last=np.where(wet, r["last"] + 1, 0))
+        yield s, out, {"native": s % 6 == 0, "gefs": complete[s]}
 
 
 def published(url):
@@ -94,25 +107,25 @@ def published(url):
         return None
 
 
-def build(run, read, timing, out, last=240):
+def build(run, read, gefs, out, last=240):
     zs = H.terrain()
     cycle = f"{run:%Y%m%d_%H}z"
     stage = out.with_name(out.name + ".new")
     shutil.rmtree(stage, ignore_errors=True)
     (stage / cycle).mkdir(parents=True)
     steps, native, timed, size = [], [], [], 0
-    for step, arrays, info in frames(read, timing, last, zs):
+    for step, arrays, info in frames(read, gefs, last, zs):
         blob = pack(arrays)
         (stage / cycle / f"f{step:03d}.bin").write_bytes(blob)
         steps.append(step); size += len(blob)
         if info["native"]: native.append(step)
-        if info["gefs_timing"]: timed.append(step)
+        if info["gefs"]: timed.append(step)
         log.info("F%03d  %.0f KB  max run-total snow %.1f in, liquid %.2f in", step, len(blob) / 1e3, arrays["snow"].max(),
                  max((arrays["rain"] + arrays["swe"] + arrays["sleet"] + arrays["fzra"]).max(), 0))
     built = dt.datetime.now(dt.timezone.utc)
     manifest = {"schema": SCHEMA, "model": "HGEFS ensemble mean (62 members)", "run": run.strftime("%Y-%m-%dT%H:00:00Z"),
                 "built": built.strftime("%Y-%m-%dT%H:%M:%SZ"), "version": built.strftime("%Y%m%d%H%M%S"), "cycle": cycle,
-                "steps": steps, "native_steps": native, "gefs_timed_steps": timed, "substeps": P.SUBSTEPS,
+                "steps": steps, "native_steps": native, "gefs_steps": timed, "substeps": P.SUBSTEPS,
                 "wet_in": round(P.WET_3H_MM * IN, 4), "missing": MISSING, "fields": [list(f) for f in FIELDS],
                 "grid": {"nx": H.NX, "ny": H.NY, "lon_min": float(H.LONS[0]), "lon_max": float(H.LONS[-1]),
                          "lat_min": float(H.LATS[-1]), "lat_max": float(H.LATS[0]), "dx": H.DX, "dy": H.DX}}
@@ -139,10 +152,10 @@ def main():
         log.info("already published")
         sys.exit(3)
     t0 = time.time()
-    timing = H.read_gefs_timing(run, list(range(6, args.steps + 1, 6)))
-    if len(timing) < args.steps // 6:
-        log.warning("GEFS timing missing for %d six-hour blocks; those are split evenly", args.steps // 6 - len(timing))
-    build(run, lambda s: H.read_step(client, run, s), timing, args.out, args.steps)
+    gefs = H.read_gefs(run, args.steps)
+    if len(gefs) < args.steps // 3 + 1:
+        log.warning("GEFS mean missing for %d of %d hours; straight-line interpolation there", args.steps // 3 + 1 - len(gefs), args.steps // 3 + 1)
+    build(run, lambda s: H.read_step(client, run, s), gefs, args.out, args.steps)
     log.info("%d NOMADS requests, %.0f MB, %.0f s", client.requests, client.bytes / 1e6, time.time() - t0)
 
 

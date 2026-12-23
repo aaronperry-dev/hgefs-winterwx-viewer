@@ -1,9 +1,10 @@
-"""Readers for the HGEFS ensemble mean (NOMADS) and the GEFS ensemble mean used only for 3-hour timing (AWS).
+"""Readers for the HGEFS ensemble mean (NOMADS) and the 3-hourly GEFS ensemble mean (AWS).
 
 HGEFS  hgefs/prod/hgefs.YYYYMMDD/HH/ensstat/products/atmos/grib2/hgefs.tHHz.{sfc,pres}.avg.fFFF.grib2
        0.25 deg, 62-member mean, F000-F240 every SIX hours (no 3-hour files exist), byte ranges from the .idx files.
-       sfc: 2-m TMP, PRMSL, APCP (6-hour bucket). pres: HGT, TMP, SPFH on 13 levels (1000-300 mb used here).
-GEFS   gefs.YYYYMMDD/HH/atmos/pgrb2ap5/geavg.tHHz.pgrb2a.0p50.fFFF, 0.5 deg, 3-hourly, 31-member mean (half of HGEFS).
+       sfc: 2-m TMP, PRMSL, APCP (6-hour bucket). pres: HGT, TMP, SPFH, VVEL on 13 levels (1000-300 mb used here).
+GEFS   gefs.YYYYMMDD/HH/atmos/pgrb2ap5/geavg.tHHz.pgrb2a.0p50.fFFF, 0.5 deg, 3-hourly, 31-member mean (half of HGEFS): precipitation,
+       2-m, pressure-level T and RH, 850-mb VVEL, and the share of members with each precipitation type.
 """
 from __future__ import annotations
 import datetime as dt
@@ -20,6 +21,7 @@ log = logging.getLogger("hgefs")
 NOMADS = "https://nomads.ncep.noaa.gov/pub/data/nccf/com/hgefs/prod"
 GEFS_AWS = "https://noaa-gefs-pds.s3.amazonaws.com"
 UA = "hgefs-winterwx-viewer/1.0 (+https://github.com/aaronperry-dev; polite sequential range client)"
+GEFS_LEVELS = (1000, 925, 850, 700, 500)
 LEVELS = (1000, 925, 850, 700, 600, 500, 400, 300)
 DOMAIN = {"lon_min": -127.0, "lon_max": -58.0, "lat_min": 23.0, "lat_max": 53.0}
 DX = 0.25
@@ -169,14 +171,16 @@ def latest_run(client, now, last_step=240, lookback=6):
 
 
 def read_step(client, run, step):
-    """One native HGEFS time in degC, m, kg/kg, mb and mm: t2, msl, tp (6-hour, absent at F000), t/z/q by level."""
+    """One native HGEFS time in degC, m, kg/kg, mb and mm: t2, msl, w850 (Pa/s), tp (6-hour, absent at F000),
+    t/z/q by level."""
     want = {("TMP", "2 m above ground", None): "t2", ("PRMSL", "mean sea level", None): "msl"}
     if step:
         want[("APCP", "surface", f"{step - 6}-{step} hour acc fcst")] = "tp"
     f = fetch_fields(client, hgefs_url(run, step, "sfc"), want)
     pl = fetch_fields(client, hgefs_url(run, step, "pres"),
-                      {(v, f"{p} mb", None): k + str(p) for v, k in (("TMP", "t"), ("HGT", "z"), ("SPFH", "q")) for p in LEVELS})
-    out = {"t2": f["t2"] - 273.15, "msl": f["msl"] / 100,
+                      {(v, f"{p} mb", None): k + str(p) for v, k in (("TMP", "t"), ("HGT", "z"), ("SPFH", "q")) for p in LEVELS}
+                      | {("VVEL", "850 mb", None): "w850"})
+    out = {"t2": f["t2"] - 273.15, "msl": f["msl"] / 100, "w850": pl["w850"],
            "t": np.stack([pl[f"t{p}"] - 273.15 for p in LEVELS]), "z": np.stack([pl[f"z{p}"] for p in LEVELS]),
            "q": np.maximum(np.stack([pl[f"q{p}"] for p in LEVELS]), 0)}
     if step:
@@ -188,7 +192,7 @@ def read_step(client, run, step):
 def check(f, step):
     """Refuse mis-decoded or mislabeled data rather than mapping it."""
     for name, a, lo, hi in (("2-m temperature", f["t2"], -70, 60), ("sea-level pressure", f["msl"], 900, 1080),
-                            ("temperature aloft", f["t"], -95, 50), ("humidity", f["q"], 0, 0.04),
+                            ("temperature aloft", f["t"], -95, 50), ("humidity", f["q"], 0, 0.04), ("850-mb vertical velocity", f["w850"], -20, 20),
                             ("6-hour precipitation", f.get("tp", np.zeros(1)), 0, 500)):
         if a.min() < lo or a.max() > hi:
             raise ValueError(f"F{step:03d} {name} out of range: {a.min():.3g} to {a.max():.3g}")
@@ -196,34 +200,48 @@ def check(f, step):
         raise ValueError(f"F{step:03d} heights do not increase upward")
 
 
-def read_gefs_timing(run, blocks, workers=8):
-    """GEFS-mean 3-hour timing for each 6-hour block end in `blocks`:
-    {step: {"tp1", "tp6": mm in the first 3 h / all 6 h, "t2a", "t2m", "t2b": 2-m T (C) at the start, middle, end}}.
-    Blocks that cannot be read are left out; the pipeline then splits those evenly and says so."""
+def saturation_q(t, rh, p):
+    """Specific humidity from temperature (degC) and relative humidity over water (%) at p mb."""
+    e = np.clip(rh, 0, 100) / 100 * 6.1094 * np.exp(17.625 * t / (243.04 + t))
+    return 0.62198 * e / (p - 0.37802 * e)
+
+
+def read_gefs(run, last, workers=8):
+    """GEFS-mean columns every 3 hours, {step: {t2, msl, w850, t, q (GEFS_LEVELS), tp3, flags}}: tp3 is the step's own
+    3-hour liquid (mm) and flags the share of members with (rain, snow, sleet, freezing rain) in it. Hours that cannot be
+    read are left out; the pipeline then falls back to straight lines and an even split there, and says so."""
     client = Client(min_interval=0.02, retries=3, timeout=30)
+    types = ("CRAIN", "CSNOW", "CICEP", "CFRZR")
 
     def one(step):
         url = f"{GEFS_AWS}/gefs.{run:%Y%m%d}/{run:%H}/atmos/pgrb2ap5/geavg.t{run:%H}z.pgrb2a.0p50.f{step:03d}"
-        want = {("TMP", "2 m above ground", None): "t2"}
+        want = {("TMP", "2 m above ground", None): "t2", ("PRMSL", "mean sea level", None): "msl", ("VVEL", "850 mb", None): "w850"}
+        want |= {(v, f"{p} mb", None): k + str(p) for v, k in (("TMP", "t"), ("RH", "r")) for p in GEFS_LEVELS}
         if step:
             start = (step - 1) // 6 * 6
             want[("APCP", "surface", f"{start}-{step} hour acc fcst")] = "tp"
+            want |= {(v, "surface", f"{start}-{step} hour ave fcst"): v for v in types}
         try:
-            return step, fetch_fields(client, url, want)
+            f = fetch_fields(client, url, want)
         except Exception as exc:
-            log.warning("GEFS timing F%03d unavailable: %s", step, exc)
+            log.warning("GEFS F%03d unavailable: %s", step, exc)
             return step, None
+        t = np.stack([f[f"t{p}"] - 273.15 for p in GEFS_LEVELS])
+        out = {"t2": f["t2"] - 273.15, "msl": f["msl"] / 100, "w850": f["w850"], "t": t,
+               "q": np.stack([saturation_q(t[k], f[f"r{p}"], p) for k, p in enumerate(GEFS_LEVELS)])}
+        if step:
+            out["tp"], out["fl"] = np.maximum(f["tp"], 0), np.clip(np.stack([f[v] for v in types]), 0, 1)
+        return step, out
 
-    steps = sorted({s for b in blocks for s in (b - 6, b - 3, b)})
     with ThreadPoolExecutor(workers) as ex:
-        got = dict(ex.map(one, steps))
-    out = {}
-    for b in blocks:
-        a, m, e = got[b - 6], got[b - 3], got[b]
-        if a and m and e:
-            out[b] = {"tp1": np.maximum(m["tp"], 0), "tp6": np.maximum(e["tp"], 0),
-                      "t2a": a["t2"] - 273.15, "t2m": m["t2"] - 273.15, "t2b": e["t2"] - 273.15}
-    return out
+        got = {s: v for s, v in ex.map(one, range(0, last + 1, 3)) if v}
+    for s, v in got.items():          # hours divisible by 6 carry 6-hour values: take the first 3 hours out
+        if s % 6 == 3:
+            v["tp3"], v["flags"] = v["tp"], v["fl"]
+        elif s and s - 3 in got:
+            first = got[s - 3]
+            v["tp3"], v["flags"] = np.maximum(v["tp"] - first["tp"], 0), np.clip(2 * v["fl"] - first["fl"], 0, 1)
+    return got
 
 
 def terrain():

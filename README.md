@@ -20,27 +20,34 @@ HGEFS is on NOMADS only (kept about two days), **every 6 hours**: there are no F
 |---|---|
 | 6-hour precipitation, 2-m temperature, sea-level pressure | HGEFS `sfc.avg` |
 | Temperature, height, humidity at 1000, 925, 850, 700, 600, 500, 400, 300 mb | HGEFS `pres.avg` |
+| 850 mb vertical velocity (dynamic cooling) | HGEFS `pres.avg` |
 | How each 6-hour total divides into two 3-hour amounts | GEFS-mean 3-hour precipitation (AWS). GEFS is half of HGEFS. The HGEFS total is never changed |
-| Column between HGEFS times | Linear in time. 2-m temperature adds the GEFS mean's mid-point departure (daily cycle) |
+| Column at the in-between hours | A straight line between HGEFS times plus the GEFS mean's departure from its own straight line: 2-m and 1000–500 mb temperature and humidity, pressure, 850 mb vertical velocity |
 | Surface pressure, 2-m humidity | Sea-level pressure with GFS terrain (`terrain_0p25.bin`); the humidity profile at that pressure |
 
-If GEFS timing is missing, that block is split evenly and the About panel says so.
+If GEFS data is missing, those hours use straight lines and an even split, and the About panel says so.
 
 ## Precipitation type
 
 Revised Bourgouin method (Birk et al. 2021, *Wea. Forecasting* 36, 425–438). Each column is scanned for wet-bulb melting energy (ME) and refreezing energy (RE), with a cloud-ice check, then the particle is followed from the top down.
 
-**Changeovers inside a step.** Every 3-hour step is cut into ten 18-minute slices. The column is interpolated to each slice and typed, and the slice's liquid goes to the types found there. Rain for 90% of the step and snow for 10% gives 90% rain and 10% snow in every product. On the map, each type with about 10% or more of the liquid is drawn as stripes as wide as its share. Within a step the liquid falls at a steady rate.
+**Changeovers inside a step.** Every 3-hour step is cut into ten 18-minute slices. The column is interpolated to each slice and typed, and the slice's liquid goes to the types found there. Rain for 90% of the step and snow for 10% gives 90% rain and 10% snow in every product. On the map, a second type with at least 10% of the liquid makes the step **Mixed**, colored by rate. Hover or tap for the shares.
+
+**Fronts and anafrontal precipitation.** The 3-hourly GEFS columns set when the cold air arrives at each level. The liquid follows its trend through each step, so rain that ends as the cold arrives leaves little snow, while precipitation that continues behind the front goes from rain to ice or snow as the shallow cold air deepens.
+
+**Dynamic cooling.** Under strong 850 mb ascent (ramping in from 0.9 to 1.5 Pa/s), a surface-based melting layer loses 4 J/kg of melting energy per mm/h of precipitation, up to 8 J/kg. Rain can then flip to snow under a heavy band. Warm layers aloft are not changed.
 
 Choices that are not in the paper:
 
 - **Shares.** The paper's scores can all reach 100% at once. Here the unclipped scores are normalized to add up to 1. For a surface melting layer the snow share is 95% at ME = 0.8 J/kg, 50% at 4.6 and 7% at 13.2, close to Bourgouin's (2000) limits.
 - **Humidity.** Averaging 62 members dries the mean column, which would hide cloud ice. Relative humidity is scaled so the moistest layer from 925 to 400 mb is saturated over ice (at most ×1.8).
 - **No melting layer over a sub-freezing surface is snow,** not freezing drizzle.
+- **Freezing line.** Liquid changes from rain to freezing rain gradually around a −0.2°C surface wet-bulb, never above 0°C.
+- **GEFS members' own types** get a 20% weight (10% with a warm layer aloft).
 - **2-m temperature limits.** Freezing rain above +1°C and sleet above +3°C become rain.
 - Steps with less than 0.012" show no type.
 
-**Check against NCEP's GEFS-mean type flags** (06Z 23 Dec 2026 run, 11 forecast hours, F012–F240): the leading type matched in 97% of wet cells, and in 83% of those within 4°C of freezing. Agreement near freezing was lowest at F012 (52%), in an ice event over Quebec. The flags are another algorithm on half of the same ensemble, not observations.
+Scores against HRRR for 23 past cases are in `VERIFICATION.md`.
 
 ## Snowfall
 
@@ -54,6 +61,6 @@ Each slice's snow water × snow ratio × melting factor. The factor is 1 up to a
 
 ## Files
 
-`build.py` (pipeline), `hgefs_source.py` (downloads), `physics.py` (type and snowfall), `test_physics.py` (tests), `index.html`, `app.js`, `style.css` (page), `basemap.*`, `leaflet.*`, `fflate.js`, `map-annotations.js` (shared with the other viewers), `make_terrain.py` (one-time terrain helper).
+`build.py` (pipeline), `hgefs_source.py` (downloads), `physics.py` (type and snowfall), `test_physics.py` (tests), `VERIFICATION.md` (scores), `index.html`, `app.js`, `style.css` (page), `basemap.*`, `leaflet.*`, `fflate.js`, `map-annotations.js` (shared with the other viewers), `make_terrain.py` (one-time terrain helper).
 
 Data compiled and map created by Aaron Perry (aaronperry-dev.github.io). Licenses: `NOTICES.md`.

@@ -17,9 +17,11 @@ const TYPES = [          // same order as physics.py
   { key: 'sleet', name: 'Sleet', colors: ['#f9ddcc', '#f9c5b7', '#f9aca0', '#f99f94', '#f88d85', '#f98078', '#f8766f', '#f96963', '#e0443f', '#a50f15'] },
   { key: 'fzra', name: 'Freezing rain', colors: ['#fc92ef', '#f386e9', '#eb78df', '#e36cd7', '#dc5fcf', '#d14dc3', '#c740ba', '#b524a7', '#a9119b', '#5e0881'] },
 ];
+const MIXED = { name: 'Mixed', colors: ['#d9c8f5', '#c6adf0', '#b391e8', '#9f76de', '#8b5cd1', '#7745c0', '#6431aa', '#522191', '#401376', '#2d0859'] };
+const LEGEND_TYPES = [...TYPES, MIXED];
 const RATE_BINS = [0.004, 0.02, 0.04, 0.07, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5];
 const RATE_TICKS = ['Tr', '.02', '.04', '.07', '.10', '.15', '.20', '.30', '.40', '.50+'];
-const MIX_MIN = 0.095;          // a type with at least ~10 % of the step's liquid is drawn (one 18-minute slice of ten)
+const MIX_MIN = 0.095;          // a second type with at least ~10 % of the step's liquid (one 18-minute slice of ten) makes it mixed
 const PRODUCTS = {
   ptype: { title: 'Precip Type & Rate', keys: ['rain', 'swe', 'sleet', 'fzra'] },
   snow: { title: 'Snowfall', keys: ['snow'], bins: [0.1, 1, 2, 3, 4, 6, 8, 12, 18, 24, 30, 36],
@@ -34,7 +36,7 @@ const PRODUCTS = {
 const SLR = { kuchera: 'Kuchera ratio', 13: '13:1', 12: '12:1', 10: '10:1' };
 const rgb = (h) => [parseInt(h.slice(1, 3), 16), parseInt(h.slice(3, 5), 16), parseInt(h.slice(5, 7), 16)];
 const binOf = (bins, v) => { let k = -1; while (k + 1 < bins.length && v >= bins[k + 1]) k++; return k; };
-for (const p of [...TYPES, ...Object.values(PRODUCTS)]) if (p.colors) p.rgb = p.colors.map(rgb);
+for (const p of [...LEGEND_TYPES, ...Object.values(PRODUCTS)]) if (p.colors) p.rgb = p.colors.map(rgb);
 
 // ---------------------------------------------------------------- contour lines
 const RED = '#e31a1c', BLUE = '#1f4fd8';
@@ -56,7 +58,7 @@ const REGIONS = {
 
 // ---------------------------------------------------------------- state
 const S = {
-  m: null, stepIdx: 0, product: 'ptype', windowH: 24, slr: 'kuchera', opacity: 0.88, cells: false, stripes: true, utc: false, theme: 'light', playing: false,
+  m: null, stepIdx: 0, product: 'ptype', windowH: 24, slr: 'kuchera', opacity: 0.88, cells: false, utc: false, theme: 'light', playing: false,
   // lines on for precip type, only station values on for the totals; each product remembers its own
   overBy: { ptype: new Set(['mslp', 'hl', 'thickness']), snow: new Set(['stations']), sleet: new Set(['stations']), fzra: new Set(['stations']), precip: new Set(['stations']) },
   get over() { return this.overBy[this.product]; },
@@ -358,7 +360,7 @@ function lruSet(cache, key, value, limit) {
   while (cache.size > limit) cache.delete(cache.keys().next().value);
 }
 function decodeFrame(raw, m, step) {
-  const n = m.grid.nx * m.grid.ny, f = { step, native: m.native_steps.includes(step), timed: m.gefs_timed_steps.includes(step) };
+  const n = m.grid.nx * m.grid.ny, f = { step, native: m.native_steps.includes(step), gefs: m.gefs_steps.includes(step) };
   const view = raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength), ctor = { '<u2': Uint16Array, '<i2': Int16Array, u1: Uint8Array };
   let o = 0;
   for (const [name, dtype, unit] of m.fields) {
@@ -419,24 +421,15 @@ const wxCanvas = makeCanvas('wx', 'wx-canvas'), isoCanvas = makeCanvas('iso', 'i
 
 // ---------------------------------------------------------------- forecast colors
 function colorOf(v) { const p = PRODUCTS[S.product], k = Number.isFinite(v) ? binOf(p.bins, v) : -1; return k < 0 ? null : p.rgb[k]; }
-// Precipitation type at one screen pixel. The four types' amounts are interpolated separately, so a cell with 90 % rain and
-// 10 % snow is drawn in rain colors with thin snow stripes: each type with at least ~10 % of the liquid gets a share of every
-// 12-pixel diagonal band equal to its share of the liquid (never thinner than 2.5 pixels).
-const BAND = 12, amt = [0, 0, 0, 0];
-function typeColor(total, along) {
+// Precipitation type at one screen pixel. The four types' amounts are interpolated separately. One type: its own colors. A second
+// type with at least ~10 % of the liquid: the mixed colors.
+const amt = [0, 0, 0, 0];
+function typeColor(total) {
   const k = binOf(RATE_BINS, total / 3);
   if (k < 0) return null;
-  let top = 0; for (let t = 1; t < 4; t++) if (amt[t] > amt[top]) top = t;
-  if (S.stripes) {
-    let pos = along % BAND;
-    for (let t = 0; t < 4; t++) {
-      if (t === top || amt[t] < MIX_MIN * total) continue;
-      const w = Math.max(2.5, BAND * amt[t] / total);
-      if (pos < w) { top = t; break; }
-      pos -= w;
-    }
-  }
-  return TYPES[top].rgb[k];
+  let top = 0, n = 0;
+  for (let t = 0; t < 4; t++) { if (amt[t] > amt[top]) top = t; if (amt[t] >= MIX_MIN * total) n++; }
+  return (n > 1 ? MIXED : TYPES[top]).rgb[k];
 }
 let offCanvas = null;
 function drawWx() {
@@ -466,7 +459,7 @@ function drawWx() {
       const v = at(grid);
       if (!(v >= min)) continue;
       let col;
-      if (parts) { for (let t = 0; t < 4; t++) amt[t] = at(parts[t]); col = typeColor(v, Math.floor(ox) + px + Math.floor(oy) + py); } else col = colorOf(v);
+      if (parts) { for (let t = 0; t < 4; t++) amt[t] = at(parts[t]); col = typeColor(v); } else col = colorOf(v);
       if (!col) continue;
       const o = (py * rw + px) * 4; d[o] = col[0]; d[o + 1] = col[1]; d[o + 2] = col[2]; d[o + 3] = 255;
     }
@@ -627,8 +620,8 @@ function legend() {
   let html = `<b class="t">${esc(legendTitle())}</b>`;
   if (S.product === 'ptype') {
     html += '<div class="sub">in/hr of liquid, 3-hour average</div>'
-      + TYPES.map((t) => `<div class="rate"><span>${t.name}</span>${bins(RATE_TICKS, t.colors)}</div>`).join('');
-    if (S.stripes) html += '<div class="mixkey"><i></i><span>Stripes: more than one type in the 3 hours.<br>Stripe width = share of the liquid (10% and up).</span></div>';
+      + LEGEND_TYPES.map((t) => `<div class="rate"><span>${t.name}</span>${bins(RATE_TICKS, t.colors)}</div>`).join('');
+    html += '<div class="note">Mixed: a second type is at least 10% of the 3-hour liquid. Hover for the shares.</div>';
   } else {
     const part = S.windowH !== 'total' && S.hours && S.hours < S.windowH ? ` · first ${S.hours} h only` : '';
     html += `<div class="sub">inches${S.product === 'snow' ? `, ${SLR[S.slr]}` : ' of liquid'}${S.frame ? ` · max ${fmtOf()(S.max)}"` : ''}${part}</div>` + bins(binLabels(p), p.colors);
@@ -640,7 +633,7 @@ function legend() {
     else rows.push(`<div><span>1000–500 mb</span><span>${sw(thkStyle(540, dark).color)}540 dam</span><span>${sw(thkStyle(534, dark).color, true)}&lt;540</span><span>${sw(thkStyle(546, dark).color, true)}&gt;540</span></div>`);
   }
   if (rows.length) html += `<div class="lines">${rows.join('')}</div>`;
-  if (S.frame && !S.frame.native) html += '<div class="note">In-between hour: HGEFS is 6-hourly, so this frame is interpolated.</div>';
+  if (S.frame && !S.frame.native) html += '<div class="note">In-between hour: HGEFS is 6-hourly, so this frame uses 3-hourly GEFS timing.</div>';
   if (el.innerHTML !== html) el.innerHTML = html;
 }
 
@@ -660,7 +653,7 @@ function valueText(ll) {
   if (S.product === 'ptype') {
     if (S.grid[i] < S.m.wet_in) return null;
     const s = sharesAt(i, S.parts), rate = `${U.rate(S.grid[i] / 3)} in/hr`;
-    return s.length === 1 ? `${s[0].name} - ${rate}` : `${s.map((x) => `${Math.round(x.share * 100)}% ${x.name.toLowerCase()}`).join(', ')} - ${rate}`;
+    return s.length === 1 || s[1].share < MIX_MIN ? `${s[0].name} - ${rate}` : `Mixed: ${s.map((x) => `${Math.round(x.share * 100)}% ${x.name.toLowerCase()}`).join(', ')} - ${rate}`;
   }
   const v = sampleBilinear(S.grid, ll.lat, ll.lng);
   return v >= PRODUCTS[S.product].bins[0] / 2 ? `${PRODUCTS[S.product].title} - ${fmtOf()(v)} in` : null;
@@ -711,11 +704,13 @@ async function showPoint() {
 
 // ---------------------------------------------------------------- About
 function about() {
-  const even = S.m && S.m.gefs_timed_steps.length < S.m.steps.length;
+  const even = S.m && S.m.gefs_steps.length < S.m.steps.length;
   $('#about').innerHTML = `<button class="x" type="button" aria-label="Close">×</button><h3>About this viewer</h3>
     <p><b>Data:</b> the mean of NOAA's Hybrid GEFS (HGEFS): 31 GEFS members plus 31 AI-based AIGEFS members, 0.25°, 00/06/12/18Z runs to F240, from NOMADS. NOAA publishes only the mean and spread, not the members, so there are no probabilities here, and heavy amounts are smoothed more with lead time.</p>
-    <p><b>3-hour steps:</b> HGEFS itself is 6-hourly. Each 6-hour precipitation total is split into two 3-hour amounts with the timing of the GEFS mean, which is 3-hourly and makes up half of HGEFS. The 6-hour HGEFS total is never changed. Temperature, moisture and pressure are interpolated between HGEFS times, and 2-m temperature also follows the GEFS daily cycle.${even ? ' <b>GEFS timing was missing for part of this run; those hours are split evenly.</b>' : ''}</p>
-    <p><b>Precip type:</b> the revised top-down Bourgouin method (Birk et al. 2021): wet-bulb melting and refreezing energy from terrain up through 300 mb, with a cloud-ice check. It runs ten times in every 3-hour step (every 18 minutes), and each slice's liquid goes to the types diagnosed at that moment. A step with rain for 90% of the time and snow for 10% keeps both, on the map (stripes), in the totals and in the point details.</p>
+    <p><b>3-hour steps:</b> HGEFS itself is 6-hourly. The GEFS mean, which is 3-hourly and makes up half of HGEFS, supplies the in-between hour: how each 6-hour precipitation total divides (the HGEFS total never changes), and how temperature and moisture from the ground to 500 mb depart from a straight line. That keeps the timing of fronts, evaporative cooling and the daily cycle.${even ? ' <b>GEFS data was missing for part of this run; those hours use straight lines and an even split.</b>' : ''}</p>
+    <p><b>Precip type:</b> the revised top-down Bourgouin method (Birk et al. 2021): wet-bulb melting and refreezing energy from terrain up through 300 mb, with a cloud-ice check. It runs ten times in every 3-hour step (every 18 minutes), and each slice's liquid goes to the types diagnosed at that moment. The GEFS members' own types get a 10–20% weight. A second type with at least 10% of the liquid makes the step <b>mixed</b>; hover for the shares.</p>
+    <p><b>Fronts and anafrontal precipitation:</b> the liquid follows its trend through each step, so precipitation that ends as the cold air arrives is not all counted as snow, and precipitation that continues behind the front changes from rain to ice or snow as the shallow cold air deepens.</p>
+    <p><b>Dynamic cooling:</b> with strong ascent at 850 mb (from 0.9 Pa/s) and heavy precipitation, up to 8 J/kg of melting energy is removed from a surface-based warm layer, so rain can flip to snow under a heavy band.</p>
     <p><b>Snowfall:</b> each slice's snow water × its snow ratio × a melting factor (all of it accumulates up to a 34.7°F surface wet-bulb, none from 37.4°F). The Kuchera ratio comes from the warmest temperature below 500 mb (5:1 to 25:1). 13:1, 12:1 and 10:1 use the same accumulating snow water.</p>
     <p><b>Sleet and freezing rain</b> are inches of liquid, not sleet depth or ice accretion. Averaging 62 members blurs shallow warm and cold layers, so both are underdone, especially past day 3.</p>
     <p>Hover for the value; click a point for details. Space plays, arrow keys step, Esc closes panels.</p>
@@ -785,7 +780,6 @@ $('#selSlr').onchange = (e) => { S.slr = e.target.value; show(S.stepIdx); };
 $('#selRegion').onchange = (e) => { if (!e.target.value) return; map.fitBounds(REGIONS[e.target.value]); e.target.value = ''; };
 $('#rngOpacity').oninput = (e) => { S.opacity = e.target.value / 100; wxCanvas.style.opacity = String(S.opacity); };
 $('#chkCells').onchange = (e) => { S.cells = e.target.checked; redraw(); };
-$('#chkStripes').onchange = (e) => { S.stripes = e.target.checked; redraw(); };
 $('#chkUtc').onchange = (e) => { S.utc = e.target.checked; if (S.frame) $('#timeLabel').textContent = timeText(S.frame.step); if (S.point) showPoint(); };
 for (const c of document.querySelectorAll('[data-ov]')) c.onchange = () => { S.over[c.checked ? 'add' : 'delete'](c.dataset.ov); redraw(); };
 for (const c of document.querySelectorAll('[data-bm]')) c.onchange = () => BM.set({ [c.dataset.bm]: c.checked });
@@ -814,7 +808,7 @@ $('#layers').addEventListener('toggle', () => {          // keep the drop-down o
 // ---------------------------------------------------------------- PNG: the map as drawn plus a title and legend strip
 function exportPng() {
   if (!S.frame) return;
-  const size = map.getSize(), W = Math.max(900, size.x), sc = W / size.x, mapH = Math.round(size.y * sc), pt = S.product === 'ptype', headH = 86, footH = pt ? 160 : 72;
+  const size = map.getSize(), W = Math.max(900, size.x), sc = W / size.x, mapH = Math.round(size.y * sc), pt = S.product === 'ptype', headH = 78, footH = 56;
   const out = document.createElement('canvas'); out.width = W; out.height = headH + mapH + footH;
   const ctx = out.getContext('2d'), dark = S.theme === 'dark', ink = dark ? '#e6eaee' : '#1a2230', muted = dark ? '#9aa6b4' : '#5b6676', o = map.getContainer().getBoundingClientRect();
   ctx.fillStyle = dark ? '#151b23' : '#fff'; ctx.fillRect(0, 0, W, out.height);
@@ -829,16 +823,17 @@ function exportPng() {
   const line = (text, weight, px, y, color) => { let f = px; do { ctx.font = `${weight} ${f}px ${FONT}`; } while (ctx.measureText(text).width > W - 28 && --f > 10); ctx.fillStyle = color; ctx.fillText(text, 14, y); };
   line(`HGEFS Mean · ${legendTitle()}${S.product === 'snow' ? ` · ${SLR[S.slr]}` : ''}`, 700, 26, 36, ink);
   line(`Valid ${timeText(S.frame.step)}  ·  ${$('#status').textContent}`, 500, 17, 64, muted);
-  const fy = headH + mapH, rowW = Math.min(W - 160, 560);
-  const strip = (y, label, labels, colors) => {
-    const x = label ? 120 : 12, w = rowW / colors.length;
-    if (label) { ctx.font = `600 11px ${FONT}`; ctx.fillStyle = ink; ctx.fillText(label, 12, y + 9); }
-    colors.forEach((c, k) => { ctx.fillStyle = c; ctx.fillRect(x + k * w, y, w, 10); });
-    ctx.font = `500 9.5px ${FONT}`; ctx.fillStyle = muted; ctx.textAlign = 'center';
-    labels.forEach((t, k) => ctx.fillText(t, x + (k + 0.5) * w, y + 21)); ctx.textAlign = 'left';
+  // one legend row across the full width: the five types side by side, or one ramp
+  const fy = headH + mapH, strip = (x, w, label, labels, colors) => {
+    const n = colors.length, b = w / n;
+    let y = fy + 6;
+    if (label) { ctx.font = `600 11px ${FONT}`; ctx.fillStyle = ink; ctx.textAlign = 'left'; ctx.fillText(label, x, y + 7); y += 11; }
+    colors.forEach((c, k) => { ctx.fillStyle = c; ctx.fillRect(x + k * b, y, b + 0.5, 9); });
+    ctx.font = `500 ${label ? 8 : 10}px ${FONT}`; ctx.fillStyle = muted; ctx.textAlign = 'center';
+    labels.forEach((t, k) => { if (b > 20 || k % 2 === 1) ctx.fillText(t, x + (k + 0.5) * b, y + (label ? 17 : 20)); }); ctx.textAlign = 'left';
   };
-  if (pt) TYPES.forEach((t, k) => strip(fy + 10 + k * 27, t.name, RATE_TICKS, t.colors)); else strip(fy + 12, '', binLabels(PRODUCTS[S.product]), PRODUCTS[S.product].colors);
-  line(`${pt ? `in/hr of liquid, 3-hour average${S.stripes ? '; stripes: more than one type in the 3 hours' : ''}` : S.product === 'snow' ? 'inches' : 'inches of liquid'} · ${CREDIT} · NOAA/NCEP HGEFS, GEFS · Natural Earth`, 500, 10.5, out.height - 10, muted);
+  if (pt) { const gap = 14, w = (W - 28 - 4 * gap) / 5; LEGEND_TYPES.forEach((t, k) => strip(14 + k * (w + gap), w, t.name, RATE_TICKS, t.colors)); } else strip(14, W - 28, '', binLabels(PRODUCTS[S.product]), PRODUCTS[S.product].colors);
+  line(`${pt ? 'in/hr of liquid, 3-hour average' : S.product === 'snow' ? 'inches' : 'inches of liquid'} · ${CREDIT} · NOAA/NCEP HGEFS, GEFS · Natural Earth`, 500, 10.5, out.height - 7, muted);
   const a = document.createElement('a');
   a.download = `hgefs_${S.m.cycle}_${S.product}${pt ? '3h' : S.windowH === 'total' ? '_total' : `${S.windowH}h`}_f${pad3(S.frame.step)}.png`;
   a.href = out.toDataURL('image/png'); a.click();

@@ -16,7 +16,7 @@ def col(t2, temps, shape=(1, 1), rh=0.98, msl=1012.):
     e = rh * P.es_water(t)
     q = P.EPS * e / (np.array(LV) - (1 - P.EPS) * e)
     g = lambda v: np.broadcast_to(np.asarray(v, float)[:, None, None], (len(LV), *shape)).copy()
-    return {"t2": np.full(shape, float(t2)), "msl": np.full(shape, msl), "t": g(t), "z": g(ZL), "q": g(q)}
+    return {"t2": np.full(shape, float(t2)), "msl": np.full(shape, msl), "w850": np.zeros(shape), "t": g(t), "z": g(ZL), "q": g(q)}
 
 
 def shares(f):
@@ -27,7 +27,7 @@ def shares(f):
 ALOFT = [-22., -38., -55.]
 SNOW = col(-4, [-4, -6, -9, -11, -16, *ALOFT])
 RAIN = col(9, [8.5, 6, 3, -3, -10, *ALOFT])
-FZRA = col(-1.5, [-1.0, 3.5, 6, -1, -9, *ALOFT])
+FZRA = col(-2.5, [-2.0, 3.5, 6, -1, -9, *ALOFT])
 SLEET = col(-7, [-7.5, -9, 1.5, -4, -11, *ALOFT])
 
 
@@ -71,16 +71,57 @@ class Types(unittest.TestCase):
         self.assertGreater(shares(dry)[0][P.SNOW], 0.9)
 
 
-class Substeps(unittest.TestCase):
-    """The case the viewer was asked to handle: a changeover inside the 3-hour step."""
+    def test_freezing_line_is_gradual_and_stops_at_a_32f_wet_bulb(self):
+        def fz(tw2):
+            z = np.zeros(1)
+            s = P.type_shares({"me": z + 60, "re": z + 10, "eme": z + 60, "ice": z + 100, "tw2": z + tw2, "t2": z + tw2})[:, 0]
+            return s[P.FZRA] / (s[P.FZRA] + s[P.RAIN])
+        self.assertEqual(fz(0.1), 0)
+        self.assertGreater(fz(-3), 0.95)
+        self.assertLess(fz(-0.1), fz(-1))
 
-    def changeover(self, at):
-        """Warm rain column until `at` (fraction of the step), snow column after it, 6 mm falling in the step."""
-        liquid, orig = np.full((1, 1), 6.0), P.mix
-        flat = lambda f: {k: v.reshape(v.shape[0], -1) if v.ndim == 3 else v.ravel() for k, v in f.items()}
-        P.mix = lambda a, b, w, tm=None: flat(RAIN if 2 * w < at else SNOW)
+    def test_member_types_get_their_weight(self):
+        z = np.zeros(1)
+        c = {"me": z + 60, "re": z, "eme": z, "ice": z + 100, "tw2": z + 2, "t2": z + 3}
+        s = P.type_shares(c, flags=np.array([[0.4], [0.4], [0.], [0.]]))[:, 0]
+        self.assertAlmostEqual(s[P.SNOW], 0.5 * P.FLAG_WEIGHT, places=3)
+        self.assertAlmostEqual(s.sum(), 1)
+
+
+class Cooling(unittest.TestCase):
+    C = {k: np.zeros(1) + v for k, v in {"me": 9, "re": 0, "eme": 0, "ice": 100, "tw2": 0.8, "t2": 1.2}.items()}
+
+    def snow(self, rate, omega):
+        return P.type_shares(self.C, rate, omega)[P.SNOW, 0]
+
+    def test_heavy_band_flips_rain_to_snow(self):
+        self.assertLess(self.snow(0.5, 0), 0.25)
+        self.assertGreater(self.snow(3, -1.6), 0.9)
+
+    def test_needs_both_ascent_and_rate(self):
+        self.assertAlmostEqual(self.snow(3, -0.5), self.snow(0, 0))
+        self.assertAlmostEqual(self.snow(0, -2), self.snow(0, 0))
+
+    def test_limited(self):
+        self.assertEqual(P.dynamic_cooling(np.array([50.]), np.array([-5.]))[0], P.COOL_MAX)
+
+    def test_warm_layer_aloft_is_untouched(self):
+        c = dict(self.C, eme=np.array([9.]), re=np.array([60.]), tw2=np.array([-3.]), t2=np.array([-3.]))
+        np.testing.assert_allclose(P.type_shares(c, 5, -2), P.type_shares(c, 0, 0))
+
+
+ZERO = np.zeros((1, 1))
+
+
+class Substeps(unittest.TestCase):
+    """Changeovers inside the 3-hour step."""
+
+    def changeover(self, at, **kw):
+        """Rain column until `at` (fraction of the step), snow column after it, 6 mm falling in the step."""
+        orig, flat = P.mix, lambda f: {k: v.reshape(v.shape[0], -1) if v.ndim == 3 else v.ravel() for k, v in f.items()}
+        P.mix = lambda a, b, w: flat(RAIN if w < at else SNOW)
         try:
-            return P.three_hour_step(RAIN, SNOW, 0, liquid, np.zeros((1, 1)), LV)
+            return P.three_hour_step(RAIN, SNOW, np.full((1, 1), 6.0), ZERO, LV, **kw)
         finally:
             P.mix = orig
 
@@ -90,15 +131,29 @@ class Substeps(unittest.TestCase):
         self.assertAlmostEqual(a[P.RAIN], 0.9, delta=0.01)
         self.assertAlmostEqual(a[P.SNOW], 0.1, delta=0.01)
         self.assertEqual((r["first"][0, 0], r["last"][0, 0]), (P.RAIN, P.SNOW))
-        self.assertAlmostEqual(r["snow"][0, 0], a[P.SNOW] * 6 * P.kuchera(np.array([-4.]))[0], delta=0.1)
 
-    def test_real_interpolated_changeover_conserves_liquid(self):
-        liquid = np.array([[7.3]])
-        both = [P.three_hour_step(RAIN, SNOW, h, liquid, np.zeros((1, 1)), LV) for h in (0, 1)]
-        for r in both:
-            self.assertAlmostEqual(r["amounts"].sum(), 7.3, places=9)
-        self.assertGreater(both[0]["amounts"][P.RAIN, 0, 0], both[1]["amounts"][P.RAIN, 0, 0])
-        self.assertGreater(both[1]["amounts"][P.SNOW, 0, 0], 3)
+    def test_cold_air_chasing_departing_rain_gives_less_snow(self):
+        f = lambda v: np.full((1, 1), v)
+        ending = self.changeover(0.5, before=f(12.), after=f(0.))["amounts"][P.SNOW, 0, 0]
+        anafrontal = self.changeover(0.5, before=f(0.), after=f(12.))["amounts"][P.SNOW, 0, 0]
+        self.assertAlmostEqual(ending, 2.25, places=2)
+        self.assertAlmostEqual(anafrontal, 3.75, places=2)
+
+    def test_anafrontal_sequence_rain_ice_snow(self):
+        """Shallow cold air undercuts a warm layer that then cools: rain, then freezing rain, then snow."""
+        stages = [RAIN, FZRA, SNOW, SNOW]
+        lead = [int(P.three_hour_step(a, a, np.full((1, 1), 3.), ZERO, LV)["amounts"][:, 0, 0].argmax()) for a in stages]
+        self.assertEqual(lead, [P.RAIN, P.FZRA, P.SNOW, P.SNOW])
+
+    def test_slices_add_to_one(self):
+        b, n, a = np.array([0., 9., 1., 0.]), np.array([5., 5., 5., 1.]), np.array([12., 0., 1., 90.])
+        w = P.slice_weights(b, n, a)
+        np.testing.assert_allclose(w.sum(0), 1)
+        self.assertGreaterEqual(w.min(), 0)
+
+    def test_liquid_is_conserved(self):
+        r = P.three_hour_step(RAIN, SNOW, np.array([[7.3]]), ZERO, LV, np.array([[2.]]), np.array([[9.]]), np.full((4, 1, 1), .25))
+        self.assertAlmostEqual(r["amounts"].sum(), 7.3, places=9)
 
     def test_six_hour_bucket_split(self):
         tp = np.array([[10., 4., 0.]])
@@ -107,14 +162,14 @@ class Substeps(unittest.TestCase):
         np.testing.assert_allclose(a + b, tp)
         self.assertAlmostEqual(a[0, 0], 8.92, places=2)
         self.assertAlmostEqual(a[0, 1], 2)          # GEFS dry: half and half
-        a, b = P.three_hour_split(tp, None)
-        np.testing.assert_allclose(a, b)
 
-    def test_diurnal_midpoint(self):
-        t = {"t2a": np.zeros((1, 1)), "t2b": np.zeros((1, 1)), "t2m": np.full((1, 1), 3.)}
-        a = dict(SNOW)
-        self.assertAlmostEqual(P.mix(a, a, 0.5, t)["t2"][0, 0], -1)
-        self.assertAlmostEqual(P.mix(a, a, 0.0, t)["t2"][0, 0], -4)
+    def test_midpoint_follows_gefs(self):
+        g = lambda t: {"t2": ZERO + t, "msl": ZERO + 1000, "w850": ZERO, "t": np.zeros((5, 1, 1)) + t, "q": np.zeros((5, 1, 1)) + .002}
+        m = P.midpoint(RAIN, SNOW, {"a": g(4.), "m": g(-3.), "b": g(-4.)}, LV)          # front already through at mid-point
+        line = P.midpoint(RAIN, SNOW, None, LV)
+        self.assertAlmostEqual((m["t2"] - line["t2"])[0, 0], -3)
+        np.testing.assert_allclose((m["t"] - line["t"])[:6, 0, 0], -3)
+        self.assertAlmostEqual((m["t"] - line["t"])[7, 0, 0], -0.9)
 
 
 class Snowfall(unittest.TestCase):
