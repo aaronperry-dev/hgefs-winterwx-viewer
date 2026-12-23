@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>HGEFS Winter Weather Viewer</title>
+<meta name="description" content="NOAA Hybrid GEFS (HGEFS) ensemble-mean winter weather in 3-hour steps to 10 days: top-down Bourgouin precipitation type with mixed-type steps, snowfall, sleet, freezing rain and total precipitation in inches.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="leaflet.css">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>HGEFS Winter Weather Viewer</h1>
+  <span id="status">Loading&hellip;</span>
+  <span class="spacer"></span>
+  <label>Product
+    <select id="selProduct">
+      <option value="ptype">Precip Type &amp; Rate</option>
+      <option value="snow">Snowfall</option>
+      <option value="sleet">Sleet</option>
+      <option value="fzra">Freezing Rain</option>
+      <option value="precip">Total Precipitation</option>
+    </select></label>
+  <label id="lblWindow">Window
+    <select id="selWindow">
+      <option value="3">3-hour</option><option value="6">6-hour</option><option value="12">12-hour</option><option value="24" selected>24-hour</option><option value="48">48-hour</option><option value="total">Run total</option>
+    </select></label>
+  <label id="lblSlr">Snow ratio
+    <select id="selSlr"><option value="kuchera">Kuchera</option><option value="13">13:1</option><option value="12">12:1</option><option value="10">10:1</option></select></label>
+  <select id="selRegion" aria-label="Zoom to a region">
+    <option value="">Zoom to region&hellip;</option><option value="conus">CONUS</option><option value="nne">Northern New England</option><option value="newengland">New England</option>
+    <option value="northeast">Northeast</option><option value="midatlantic">Mid-Atlantic</option><option value="southeast">Southeast</option><option value="midwest">Midwest and Great Lakes</option>
+    <option value="nplains">Northern Plains</option><option value="splains">Southern Plains</option><option value="rockies">Rockies</option><option value="southwest">Southwest</option><option value="northwest">Northwest</option>
+  </select>
+  <label>Opacity <input type="range" id="rngOpacity" min="30" max="100" value="88"></label>
+  <details id="layers"><summary>Layers</summary><div>
+    <b>Contour lines</b>
+    <label><input type="checkbox" data-ov="mslp" checked><i class="ln mslp"></i>Sea-level pressure (mb)</label>
+    <label><input type="checkbox" data-ov="hl" checked> High / low centers</label>
+    <label><input type="checkbox" data-ov="thickness" checked><i class="ln thk"></i>1000–500 mb thickness (dam)</label>
+    <label><input type="checkbox" data-ov="tw"><i class="ln tw"></i>Surface wet-bulb</label>
+    <label><input type="checkbox" data-ov="warm"><i class="ln warm"></i>Wet-bulb aloft (925–700 mb max)</label>
+    <b>Map</b>
+    <label><input type="checkbox" data-ov="stations" checked> Station values (totals)</label>
+    <span class="hint">Lines and values are remembered per product.</span>
+    <label><input type="checkbox" data-bm="states" checked> State borders</label>
+    <label><input type="checkbox" data-bm="counties" checked> Counties</label>
+    <label><input type="checkbox" data-bm="labels" checked> Place names</label>
+    <label><input type="checkbox" data-bm="shore" checked> Coastlines</label>
+    <label><input type="checkbox" data-bm="grat"> Lat/lon grid</label>
+    <label><input type="checkbox" id="chkStripes" checked> Stripes where types mix</label>
+    <label><input type="checkbox" id="chkCells"> Grid cells (no smoothing)</label>
+    <label><input type="checkbox" id="chkUtc"> Times in UTC</label>
+  </div></details>
+  <button id="btnPng" type="button" disabled>PNG</button>
+  <button id="btnTheme" type="button">Dark</button>
+  <button id="btnAbout" type="button">About</button>
+</header>
+<main>
+  <div id="map" role="application" aria-label="HGEFS forecast map"></div>
+  <div id="legend" title="Click to minimize or expand"></div>
+  <div id="tip" hidden></div>
+  <aside id="point" hidden></aside>
+  <aside id="about" hidden></aside>
+  <div id="banner" hidden></div>
+</main>
+<footer>
+  <button id="btnPlay" type="button">Play</button>
+  <button id="btnPrev" type="button" aria-label="Previous 3-hour step">&#9664;</button>
+  <input type="range" id="rngTime" min="0" max="0" value="0" aria-label="Forecast hour">
+  <button id="btnNext" type="button" aria-label="Next 3-hour step">&#9654;&#65038;</button>
+  <span id="timeLabel">&ndash;</span>
+</footer>
+<script src="leaflet.js"></script>
+<script src="fflate.js"></script>
+<script src="basemap.js"></script>
+<script src="map-annotations.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
+
