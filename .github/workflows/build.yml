@@ -1,56 +1,78 @@
 name: Build and deploy HGEFS viewer
 on:
-  schedule:            # HGEFS is complete about 6 h 45 min after each 00/06/12/18Z cycle; the later runs are backups
-    - cron: "52 0,6,12,18 * * *"
-    - cron: "27 1,7,13,19 * * *"
-    - cron: "17 2,8,14,20 * * *"
+  schedule:            # members are complete about 5 h 35 min after each 00/06/12/18Z cycle; the later runs are backups
+    - cron: "42 5,11,17,23 * * *"
+    - cron: "22 0,6,12,18 * * *"
+    - cron: "17 1,7,13,19 * * *"
   push:
     branches: [main]
     paths-ignore: ["**.md"]
   workflow_dispatch:
 permissions:
   contents: read
-  pages: write
-  id-token: write
 concurrency:
   group: pages
   cancel-in-progress: false
 jobs:
-  build:
+  plan:                # test the code and pick the cycle; scheduled runs stop here when the site already shows it
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 10
     outputs:
-      deploy: ${{ steps.data.outputs.deploy }}
+      run: ${{ steps.plan.outputs.run }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-          cache: pip
+        with: { python-version: "3.12", cache: pip }
       - run: pip install -r requirements.txt
       - run: python -m unittest -v
-      # Scheduled runs stop here when the site already shows the newest cycle. If the download fails, the job fails and
-      # the site keeps showing the previous complete run.
-      - name: Fetch the newest HGEFS cycle and build the frames
-        id: data
+      - id: plan
         env:
           EVENT: ${{ github.event_name }}
         run: |
           site="https://$GITHUB_REPOSITORY_OWNER.github.io/${GITHUB_REPOSITORY#*/}"
-          args=(); if [ "$EVENT" = schedule ]; then args=(--skip-if-published "$site"); fi
-          code=0; python build.py --out data "${args[@]}" || code=$?
-          if [ $code -eq 3 ]; then echo "deploy=false" >> "$GITHUB_OUTPUT"; exit 0; fi
-          [ $code -eq 0 ] || exit $code
-          mkdir _site && cp -r data index.html ./*.js ./*.css basemap.json NOTICES.md _site/
-          echo "deploy=true" >> "$GITHUB_OUTPUT"
-      - if: steps.data.outputs.deploy == 'true'
-        uses: actions/upload-pages-artifact@v3
-        with:
-          path: _site
-  deploy:
-    needs: build
-    if: needs.build.outputs.deploy == 'true'
+          if [ "$EVENT" = schedule ]; then python plan.py --skip-if-published "$site"; else python plan.py; fi
+  members:             # 62 members in 13 parallel groups. AIGEFS is split further because NOMADS limits requests per machine
+    needs: plan
+    if: needs.plan.outputs.run != ''
     runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ["gefs:0/2", "gefs:1/2", "ai:0/11", "ai:1/11", "ai:2/11", "ai:3/11", "ai:4/11", "ai:5/11", "ai:6/11", "ai:7/11", "ai:8/11", "ai:9/11", "ai:10/11"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12", cache: pip }
+      - run: pip install -r requirements.txt
+      - run: python shard.py --run "${{ needs.plan.outputs.run }}" --part "${{ matrix.part }}" --out parts
+      - uses: actions/upload-artifact@v4
+        with:
+          name: part-${{ strategy.job-index }}
+          path: parts/
+          retention-days: 1
+          compression-level: 0
+  combine:             # goes ahead without a failed group as long as 20 members of each system are there
+    needs: [plan, members]
+    if: ${{ !cancelled() && needs.plan.outputs.run != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12", cache: pip }
+      - run: pip install -r requirements.txt
+      - uses: actions/download-artifact@v4
+        with: { pattern: "part-*", path: parts }
+      - run: python combine.py --parts parts --out data
+      - run: mkdir _site && cp -r data index.html ./*.js ./*.css basemap.json NOTICES.md _site/
+      - uses: actions/upload-pages-artifact@v3
+        with: { path: _site }
+  deploy:              # if anything above fails, the site keeps showing the previous run
+    needs: combine
+    if: ${{ !cancelled() && needs.combine.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions: { pages: write, id-token: write }
     environment:
       name: github-pages
       url: ${{ steps.d.outputs.page_url }}
