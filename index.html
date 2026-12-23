@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>HGEFS Winter Weather Viewer</title>
-<meta name="description" content="NOAA Hybrid GEFS (HGEFS) ensemble-mean winter weather in 3-hour steps to 10 days: top-down Bourgouin precipitation type with mixed-type areas, snowfall, sleet, freezing rain and total precipitation in inches.">
+<meta name="description" content="NOAA Hybrid GEFS (HGEFS) 62-member winter weather, typed member by member, with probability-matched means, in 3-hour steps to 10 days: top-down Bourgouin precipitation type with mixed-type areas, snowfall, sleet, freezing rain and total precipitation in inches.">
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="leaflet.css">
 <link rel="stylesheet" href="style.css">
@@ -22,6 +22,8 @@
       <option value="fzra">Freezing Rain</option>
       <option value="precip">Total Precipitation</option>
     </select></label>
+  <label>Amounts
+    <select id="selStat"><option value="pmm">PMM</option><option value="mean">Mean</option></select></label>
   <label id="lblWindow">Window
     <select id="selWindow">
       <option value="3">3-hour</option><option value="6">6-hour</option><option value="12">12-hour</option><option value="24" selected>24-hour</option><option value="48">48-hour</option><option value="total">Run total</option>

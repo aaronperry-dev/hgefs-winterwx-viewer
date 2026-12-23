@@ -1,11 +1,4 @@
-"""Readers for the HGEFS ensemble mean (NOMADS) and the 3-hourly GEFS ensemble mean (AWS).
-
-HGEFS  hgefs/prod/hgefs.YYYYMMDD/HH/ensstat/products/atmos/grib2/hgefs.tHHz.{sfc,pres}.avg.fFFF.grib2
-       0.25 deg, 62-member mean, F000-F240 every SIX hours (no 3-hour files exist), byte ranges from the .idx files.
-       sfc: 2-m TMP, PRMSL, APCP (6-hour bucket). pres: HGT, TMP, SPFH, VVEL on 13 levels (1000-300 mb used here).
-GEFS   gefs.YYYYMMDD/HH/atmos/pgrb2ap5/geavg.tHHz.pgrb2a.0p50.fFFF, 0.5 deg, 3-hourly, 31-member mean (half of HGEFS): precipitation,
-       2-m, pressure-level T and RH, 850-mb VVEL, and the share of members with each precipitation type.
-"""
+"""Grid, GRIB byte-range reading, checks and the 3-hourly GEFS ensemble mean (0.5 deg, AWS)."""
 from __future__ import annotations
 import datetime as dt
 import logging
@@ -18,7 +11,6 @@ import numpy as np
 import requests
 
 log = logging.getLogger("hgefs")
-NOMADS = "https://nomads.ncep.noaa.gov/pub/data/nccf/com/hgefs/prod"
 GEFS_AWS = "https://noaa-gefs-pds.s3.amazonaws.com"
 UA = "hgefs-winterwx-viewer/1.0 (+https://github.com/aaronperry-dev; polite sequential range client)"
 GEFS_LEVELS = (1000, 925, 850, 700, 500)
@@ -155,40 +147,6 @@ def fetch_fields(client, url, want):
     return out
 
 
-def hgefs_url(run, step, kind):
-    return f"{NOMADS}/hgefs.{run:%Y%m%d}/{run:%H}/ensstat/products/atmos/grib2/hgefs.t{run:%H}z.{kind}.avg.f{step:03d}.grib2"
-
-
-def latest_run(client, now, last_step=240, lookback=6):
-    """Newest cycle whose last surface and pressure files are both posted."""
-    run = now.astimezone(dt.timezone.utc).replace(minute=0, second=0, microsecond=0)
-    run -= dt.timedelta(hours=run.hour % 6)
-    for _ in range(lookback):
-        if all(client.get(hgefs_url(run, last_step, k) + ".idx", missing_ok=True) for k in ("sfc", "pres")):
-            return run
-        run -= dt.timedelta(hours=6)
-    raise RuntimeError("no complete HGEFS cycle on NOMADS")
-
-
-def read_step(client, run, step):
-    """One native HGEFS time in degC, m, kg/kg, mb and mm: t2, msl, w850 (Pa/s), tp (6-hour, absent at F000),
-    t/z/q by level."""
-    want = {("TMP", "2 m above ground", None): "t2", ("PRMSL", "mean sea level", None): "msl"}
-    if step:
-        want[("APCP", "surface", f"{step - 6}-{step} hour acc fcst")] = "tp"
-    f = fetch_fields(client, hgefs_url(run, step, "sfc"), want)
-    pl = fetch_fields(client, hgefs_url(run, step, "pres"),
-                      {(v, f"{p} mb", None): k + str(p) for v, k in (("TMP", "t"), ("HGT", "z"), ("SPFH", "q")) for p in LEVELS}
-                      | {("VVEL", "850 mb", None): "w850"})
-    out = {"t2": f["t2"] - 273.15, "msl": f["msl"] / 100, "w850": pl["w850"],
-           "t": np.stack([pl[f"t{p}"] - 273.15 for p in LEVELS]), "z": np.stack([pl[f"z{p}"] for p in LEVELS]),
-           "q": np.maximum(np.stack([pl[f"q{p}"] for p in LEVELS]), 0)}
-    if step:
-        out["tp"] = np.maximum(f["tp"], 0)
-    check(out, step)
-    return out
-
-
 def check(f, step):
     """Refuse mis-decoded or mislabeled data rather than mapping it."""
     for name, a, lo, hi in (("2-m temperature", f["t2"], -70, 60), ("sea-level pressure", f["msl"], 900, 1080),
@@ -207,11 +165,9 @@ def saturation_q(t, rh, p):
 
 
 def read_gefs(run, last, workers=8):
-    """GEFS-mean columns every 3 hours, {step: {t2, msl, w850, t, q (GEFS_LEVELS), tp3, flags}}: tp3 is the step's own
-    3-hour liquid (mm) and flags the share of members with (rain, snow, sleet, freezing rain) in it. Hours that cannot be
-    read are left out; the pipeline then falls back to straight lines and an even split there, and says so."""
+    """GEFS-mean columns every 3 hours, {step: {t2, msl, w850, t, q (GEFS_LEVELS), tp3}}: tp3 is the step's own 3-hour liquid (mm).
+    Hours that cannot be read are left out; the pipeline then uses straight lines and an even split there, and says so."""
     client = Client(min_interval=0.02, retries=3, timeout=30)
-    types = ("CRAIN", "CSNOW", "CICEP", "CFRZR")
 
     def one(step):
         url = f"{GEFS_AWS}/gefs.{run:%Y%m%d}/{run:%H}/atmos/pgrb2ap5/geavg.t{run:%H}z.pgrb2a.0p50.f{step:03d}"
@@ -220,7 +176,6 @@ def read_gefs(run, last, workers=8):
         if step:
             start = (step - 1) // 6 * 6
             want[("APCP", "surface", f"{start}-{step} hour acc fcst")] = "tp"
-            want |= {(v, "surface", f"{start}-{step} hour ave fcst"): v for v in types}
         try:
             f = fetch_fields(client, url, want)
         except Exception as exc:
@@ -230,17 +185,16 @@ def read_gefs(run, last, workers=8):
         out = {"t2": f["t2"] - 273.15, "msl": f["msl"] / 100, "w850": f["w850"], "t": t,
                "q": np.stack([saturation_q(t[k], f[f"r{p}"], p) for k, p in enumerate(GEFS_LEVELS)])}
         if step:
-            out["tp"], out["fl"] = np.maximum(f["tp"], 0), np.clip(np.stack([f[v] for v in types]), 0, 1)
+            out["tp"] = np.maximum(f["tp"], 0)
         return step, out
 
     with ThreadPoolExecutor(workers) as ex:
         got = {s: v for s, v in ex.map(one, range(0, last + 1, 3)) if v}
     for s, v in got.items():          # hours divisible by 6 carry 6-hour values: take the first 3 hours out
         if s % 6 == 3:
-            v["tp3"], v["flags"] = v["tp"], v["fl"]
+            v["tp3"] = v["tp"]
         elif s and s - 3 in got:
-            first = got[s - 3]
-            v["tp3"], v["flags"] = np.maximum(v["tp"] - first["tp"], 0), np.clip(2 * v["fl"] - first["fl"], 0, 1)
+            v["tp3"] = np.maximum(v["tp"] - got[s - 3]["tp"], 0)
     return got
 
 

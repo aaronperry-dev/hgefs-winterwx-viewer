@@ -1,10 +1,17 @@
 """python -m unittest -v   (no network needed)"""
+import datetime as dt
 import gzip
+import json
+import tempfile
 import unittest
+from pathlib import Path
 import numpy as np
-import build as B
+import combine as C
 import hgefs_source as H
+import members as M
 import physics as P
+import pmm
+import shard as S
 
 LV = H.LEVELS
 ZL = np.array([110., 780., 1480., 3050., 4300., 5700., 7400., 9500.])          # m, a typical cold-season column
@@ -25,6 +32,7 @@ def shares(f):
 
 
 ALOFT = [-22., -38., -55.]
+MILD = col(5, [4.5, 3, 1, -5, -11, *ALOFT])          # not cold or warm enough to skip slicing
 SNOW = col(-4, [-4, -6, -9, -11, -16, *ALOFT])
 RAIN = col(9, [8.5, 6, 3, -3, -10, *ALOFT])
 FZRA = col(-2.5, [-2.0, 3.5, 6, -1, -9, *ALOFT])
@@ -78,14 +86,7 @@ class Types(unittest.TestCase):
             return s[P.FZRA] / (s[P.FZRA] + s[P.RAIN])
         self.assertEqual(fz(0.1), 0)
         self.assertGreater(fz(-3), 0.95)
-        self.assertLess(fz(-0.1), fz(-1))
-
-    def test_member_types_get_their_weight(self):
-        z = np.zeros(1)
-        c = {"me": z + 60, "re": z, "eme": z, "ice": z + 100, "tw2": z + 2, "t2": z + 3}
-        s = P.type_shares(c, flags=np.array([[0.4], [0.4], [0.], [0.]]))[:, 0]
-        self.assertAlmostEqual(s[P.SNOW], 0.5 * P.FLAG_WEIGHT, places=3)
-        self.assertAlmostEqual(s.sum(), 1)
+        self.assertLess(fz(-0.05), 0.65)
 
 
 class Cooling(unittest.TestCase):
@@ -118,19 +119,24 @@ class Substeps(unittest.TestCase):
 
     def changeover(self, at, **kw):
         """Rain column until `at` (fraction of the step), snow column after it, 6 mm falling in the step."""
-        orig, flat = P.mix, lambda f: {k: v.reshape(v.shape[0], -1) if v.ndim == 3 else v.ravel() for k, v in f.items()}
-        P.mix = lambda a, b, w: flat(RAIN if w < at else SNOW)
+        orig, n = P.column, [0]
+        flat = lambda f: {k: v.reshape(v.shape[0], -1) if v.ndim == 3 else v.ravel() for k, v in f.items()}
+
+        def switched(t2, msl, zs, t, z, q, levels, **kw):
+            f = flat(RAIN if (n[0] + 0.5) / P.SUBSTEPS < at else SNOW)
+            n[0] += 1
+            return orig(f["t2"], f["msl"], zs, f["t"], f["z"], f["q"], levels)
+        P.column = switched
         try:
-            return P.three_hour_step(RAIN, SNOW, np.full((1, 1), 6.0), ZERO, LV, **kw)
+            return P.three_hour_step(MILD, SNOW, np.full((1, 1), 6.0), ZERO, LV, **kw)
         finally:
-            P.mix = orig
+            P.column = orig
 
     def test_ninety_percent_rain_ten_percent_snow(self):
         r = self.changeover(0.9)
         a = r["amounts"][:, 0, 0] / 6.0
         self.assertAlmostEqual(a[P.RAIN], 0.9, delta=0.01)
         self.assertAlmostEqual(a[P.SNOW], 0.1, delta=0.01)
-        self.assertEqual((r["first"][0, 0], r["last"][0, 0]), (P.RAIN, P.SNOW))
 
     def test_cold_air_chasing_departing_rain_gives_less_snow(self):
         f = lambda v: np.full((1, 1), v)
@@ -152,7 +158,7 @@ class Substeps(unittest.TestCase):
         self.assertGreaterEqual(w.min(), 0)
 
     def test_liquid_is_conserved(self):
-        r = P.three_hour_step(RAIN, SNOW, np.array([[7.3]]), ZERO, LV, np.array([[2.]]), np.array([[9.]]), np.full((4, 1, 1), .25))
+        r = P.three_hour_step(RAIN, SNOW, np.array([[7.3]]), ZERO, LV, np.array([[2.]]), np.array([[9.]]))
         self.assertAlmostEqual(r["amounts"].sum(), 7.3, places=9)
 
     def test_six_hour_bucket_split(self):
@@ -189,19 +195,95 @@ class Files(unittest.TestCase):
         with self.assertRaises(ValueError):
             H.split_messages(b"HTML" + m(40))
 
-    def test_frames_are_three_hourly_and_run_totals_add_up(self):
+    def test_shortcuts_match_the_full_calculation(self):
+        """Columns that skip slicing get what slicing would give them."""
+        warm = col(12, [11, 9, 5, -2, -9, *ALOFT])
+        for f, k in ((SNOW, P.SNOW), (warm, P.RAIN)):
+            fast = P.three_hour_step(f, f, ZERO + 5, ZERO, LV)
+            keep, P.SURE_RAIN_C, tiny = P.SURE_RAIN_C, 99, dict(f, t=f["t"].copy())
+            tiny["t"][7] += 60 if k == P.SNOW else 0          # a warm 300-mb level turns the snow shortcut off
+            slow = P.three_hour_step(tiny, tiny, ZERO + 5, ZERO, LV)
+            P.SURE_RAIN_C = keep
+            self.assertAlmostEqual(fast["amounts"][k, 0, 0], 5)
+            np.testing.assert_allclose(fast["amounts"], slow["amounts"], atol=0.02)
+            np.testing.assert_allclose(fast["snow"], slow["snow"], rtol=0.01, atol=0.1)
+
+    def test_hypsometric_heights(self):
+        z = P.heights(np.array([1013.25]), None, np.array([[14.3], [11.5], [5.5], [-4.6], [-12.3], [-21.2]]), np.zeros((6, 1)), (1000, 925, 850, 700, 600, 500))
+        np.testing.assert_allclose(z[:, 0], [111, 762, 1457, 3012, 4206, 5574], atol=25)          # standard atmosphere
+
+
+class Matching(unittest.TestCase):
+    ny, nx = 48, 64
+
+    def field(self, shift, peak):
+        y, x = np.mgrid[:self.ny, :self.nx]
+        return peak * np.exp(-((y - 24) ** 2 + (x - 32 - shift) ** 2) / 30)
+
+    def test_restores_peaks_in_the_mean_position(self):
+        mem = np.stack([self.field(s, 4000.) for s in np.linspace(-8, 8, 31)]).reshape(31, -1).astype("f4")
+        mean, out = mem.mean(0).reshape(self.ny, self.nx), pmm.LocalPMM(self.ny, self.nx)(mem)
+        self.assertLess(mean.max(), 2600)
+        self.assertGreater(out.max(), 3600)
+        self.assertLessEqual(out.max(), 4000 * 1.02)
+        self.assertEqual(np.unravel_index(out.argmax(), out.shape), np.unravel_index(mean.argmax(), mean.shape))
+        self.assertAlmostEqual(out.mean() / mean.mean(), 1, delta=0.05)
+
+    def test_identical_members_are_unchanged(self):
+        f = self.field(0, 3000.)
+        out = pmm.LocalPMM(self.ny, self.nx)(np.repeat(f.reshape(1, -1), 20, 0).astype("f4"))
+        np.testing.assert_allclose(out[f > 20], f[f > 20], rtol=0.03)
+
+    def test_dry_stays_dry(self):
+        self.assertEqual(pmm.LocalPMM(self.ny, self.nx)(np.zeros((9, self.ny * self.nx), "f4")).max(), 0)
+
+
+class Files(unittest.TestCase):
+    def test_grib_message_split(self):
+        m = lambda n: b"GRIB\0\0\0\2" + n.to_bytes(8, "big") + b"x" * (n - 16)
+        self.assertEqual([len(x) for x in H.split_messages(m(40) + m(25))], [40, 25])
+        with self.assertRaises(ValueError):
+            H.split_messages(b"HTML" + m(40))
+
+    def test_members_to_site(self):
+        """Half the members rain, half snow: read, typed, pooled and matched into the viewer's files."""
         shape = (H.NY, H.NX)
-        def read(step):
-            f = col(2 - step, [2 - step, -1 - step, -6, -11, -16, *ALOFT], shape)
-            return dict(f, tp=np.full(shape, 6.0)) if step else f
-        got = list(B.frames(read, {}, 12, np.zeros(shape)))
-        self.assertEqual([g[0] for g in got], [3, 6, 9, 12])
-        self.assertEqual([g[2]["native"] for g in got], [False, True, False, True])
-        last = got[-1][1]
-        total = sum(last[k][0, 0] for k in ("rain", "swe", "sleet", "fzra"))
-        self.assertAlmostEqual(total, 12 / 25.4, places=9)
-        raw = gzip.decompress(B.pack(last))
-        self.assertEqual(len(raw), H.NX * H.NY * sum(np.dtype(f[1]).itemsize for f in B.FIELDS))
+        def ai(client, run, m, step):
+            return dict(col(-4 if m % 2 else 12, [-4, -6, -9, -11, -16, *ALOFT] if m % 2 else [11, 9, 5, -2, -9, *ALOFT], shape)), np.full(shape, 6.0) if step else None
+        def gefs(client, run, m, step):
+            c, tp = ai(client, run, m, step)
+            pick = [LV.index(p) if p in LV else 0 for p in M.GEFS_L]
+            order = lambda v: np.stack([v[k] if p in LV else (v[LV.index(max(l for l in LV if l < p))] + v[LV.index(min(l for l in LV if l > p))]) / 2 for p, k in zip(M.GEFS_L, pick)])
+            return dict(c, t=order(c["t"]), q=order(c["q"]), z=order(c["z"])), None if tp is None else tp / (1 if step % 6 == 0 else 2)
+        keep, need = (M.ai_step, M.gefs_step, H.Client.get), C.MIN_EACH
+        M.ai_step, M.gefs_step, H.Client.get, C.MIN_EACH = ai, gefs, lambda *a, **k: b"", 2
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                d = Path(d)
+                for system in ("gefs", "ai"):
+                    each, sums = {f: [] for f in S.FIELDS}, None
+                    for m in (0, 1):
+                        _, r = S.member((f"{system}{m:02d}", dt.datetime(2026, 1, 1), 6, {}, 0))
+                        self.assertIsNotNone(r)
+                        for f in S.FIELDS: each[f].append(r[0][f])
+                        sums = list(r[1:]) if sums is None else [a + b for a, b in zip(sums, r[1:])]
+                    np.savez(d / f"part_{system}_0.npz", names=np.array([f"{system}00", f"{system}01"]), run="2026010100", steps=6, gefs_steps=np.array([0, 3, 6]),
+                             **{f"m_{f}": np.stack(v) for f, v in each.items()}, **dict(zip(("types", "cats", "snow", "stick", "state"), sums)))
+                C.combine(d, d / "data", 1)
+                man = json.loads((d / "data/manifest.json").read_text())
+                def read(name, fields):
+                    raw, o, out = gzip.decompress((d / "data" / man["cycle"] / f"{name}.bin").read_bytes()), 0, {}
+                    for k, t, u in fields:
+                        a = np.frombuffer(raw, t, H.NX * H.NY, o); o += a.nbytes; out[k] = a * u
+                    self.assertEqual(o, len(raw))
+                    return out
+                mean, w = read("f006", man["fields"]), read("w000_f006", man["pmm_fields"])
+        finally:
+            (M.ai_step, M.gefs_step, H.Client.get), C.MIN_EACH = keep, need
+        self.assertEqual((man["steps"], man["members"]), ([3, 6], {"gefs": 2, "ai": 2}))
+        self.assertAlmostEqual(np.median(mean["rain"] + mean["swe"]), 6 / 25.4, places=3)
+        self.assertEqual((np.median(mean["c_rain"]), np.median(mean["c_snow"]), mean["c_mixed"].max()), (50, 50, 0))
+        self.assertAlmostEqual(np.median(w["precip"]), 6 / 25.4, delta=0.01)
 
 
 if __name__ == "__main__":

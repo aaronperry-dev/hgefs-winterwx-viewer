@@ -1,4 +1,4 @@
-"""Top-down Bourgouin precipitation type and snowfall for ensemble-mean columns, integrated in short sub-steps.
+"""Top-down Bourgouin precipitation type and snowfall for one member's columns, integrated in short sub-steps.
 
 Type follows the revised Bourgouin method (Birk et al. 2021, Wea. Forecasting 36, 425-438): each column is scanned for
 wet-bulb melting energy (ME) and refreezing energy (RE), and an ice-crystal check on cloud-top temperature decides whether
@@ -15,7 +15,7 @@ and typed there, and that slice's liquid goes to the types it diagnoses. Rain fo
 10 % therefore gives 90 % rain and 10 % snow, not "rain".
 
 What makes frontal timing work (rain changing to ice or snow behind a cold front, precipitation ending as the cold arrives):
-the columns at the in-between hours follow the 3-hourly GEFS mean instead of a straight line (nodes), and the liquid is
+the in-between hours of the 6-hourly AIGEFS follow the 3-hourly GEFS mean instead of a straight line (midpoint), and the liquid is
 spread through each step by its trend from step to step (slice_weights).
 
 The constants marked FIT were chosen by leave-one-storm-out scoring against HRRR hourly types; see VERIFICATION.md.
@@ -29,9 +29,9 @@ WET_3H_MM = 0.3                  # 3-hour liquid needed to show a type (0.012 in
 RAIN, SNOW, SLEET, FZRA = range(4)
 FZRA_MAX_T2, SLEET_MAX_T2 = 1.0, 3.0      # degC; warmer than this the freezing rain / sleet share becomes rain
 KUCHERA_RANGE = (5.0, 25.0)
-FZ_CENTER, FZ_WIDTH = -0.2, 0.6           # FIT: surface wet-bulb (degC) where liquid is as likely to freeze as not, and its spread
-FLAG_WEIGHT, FLAG_WEIGHT_NOSE = 0.2, 0.1  # FIT: weight of the GEFS members' own types (surface melting; warm layer aloft)
+FZ_CENTER, FZ_WIDTH = 0.0, 0.15           # FIT: surface wet-bulb (degC) where liquid starts to freeze, and its spread
 COOL, ASCENT, COOL_MAX = 4.0, (0.9, 1.5), 8.0   # FIT: dynamic cooling, J/kg per mm/h; 850-mb ascent ramp (Pa/s); limit (J/kg)
+SURE_RAIN_C = 8.0
 GEFS_LEVELS = (1000, 925, 850, 700, 500)
 
 
@@ -64,6 +64,16 @@ def dewpoint(e):
     return 243.04 * ln / (17.625 - ln)
 
 
+def heights(msl, t2, t, q, levels):
+    """Heights (m) of the pressure levels from sea-level pressure and the virtual temperature profile (hypsometric)."""
+    tv = (t + T0) * (1 + 0.608 * q)
+    lo = RD / G * tv[0] * np.log(msl / levels[0])
+    out = [lo]
+    for k in range(1, len(levels)):
+        out.append(out[-1] + RD / G * (tv[k - 1] + tv[k]) / 2 * np.log(levels[k - 1] / levels[k]))
+    return np.stack(out)
+
+
 def surface(t2, msl, zs, q, levels):
     """Surface pressure (mb, from sea-level pressure and terrain) and 2-m vapor pressure (from the humidity profile at that
     pressure): HGEFS publishes neither surface pressure nor any 2-m moisture."""
@@ -92,9 +102,10 @@ def ice_score(t):
     return np.where(t <= -15, 100.0, np.where(t >= -7, 0.0, np.clip(poly, 0, 100)))
 
 
-def column(t2, msl, zs, t, z, q, levels, rescale_rh=True):
-    """Scan flattened columns. t, z, q: (level, cell), levels from 1000 mb upward. Returns a dict of 1-D arrays."""
-    sp, e2 = surface(t2, msl, zs, q, levels)
+def column(t2, msl, zs, t, z, q, levels, rescale_rh=True, e2=None):
+    """Scan flattened columns. e2: 2-m vapor pressure (mb) where the model publishes it. t, z, q: (level, cell), levels from 1000 mb upward. Returns a dict of 1-D arrays."""
+    sp, derived = surface(t2, msl, zs, q, levels)
+    e2 = derived if e2 is None else np.minimum(e2, es_water(t2))
     tw2 = wet_bulb(t2, e2, sp)
     n = len(levels)
     p = np.asarray(levels, float)[:, None]
@@ -103,8 +114,8 @@ def column(t2, msl, zs, t, z, q, levels, rescale_rh=True):
     rh2 = 100 * e2 / es_ice(t2)
     above = (p < sp) & (z > zs + 2)
     if rescale_rh:
-        # Averaging 62 members leaves the mean column unsaturated even where every member is precipitating, more so with
-        # lead time. Scale it so its moistest layer (925-400 mb) is saturated with respect to ice; never scale it down.
+        # A model column is often a little below saturation where it is precipitating, most of all in the AI members. Scale it
+        # so its moistest layer (925-400 mb) is saturated with respect to ice; never scale it down.
         mid = above & (p <= 925) & (p >= 400)
         top = np.max(np.where(mid, rh, 0), axis=0)
         f = np.clip(100 / np.maximum(top, 1), 1, 1.8)
@@ -157,17 +168,16 @@ def dynamic_cooling(rate, omega):
     """Melting energy (J/kg) taken out of a surface-based melting layer under strong ascent and heavy precipitation.
 
     Lifting and melting snow cool the layer toward 32 F, which can flip rain to snow under a heavy band. The model
-    temperatures already hold what the 0.25-degree mean resolves; averaging 62 members with bands in different places
-    loses the rest. It acts only where the mean itself has strong 850-mb ascent, and is limited to COOL_MAX."""
+    temperatures already hold what a 0.25-0.5 degree grid resolves; narrow bands are stronger than that. It acts only where
+    the member itself has strong 850-mb ascent, and is limited to COOL_MAX."""
     lift = np.clip((-omega - ASCENT[0]) / (ASCENT[1] - ASCENT[0]), 0, 1)
     return np.minimum(COOL * rate * lift, COOL_MAX)
 
 
-def type_shares(c, rate=0.0, omega=0.0, flags=None):
+def type_shares(c, rate=0.0, omega=0.0):
     """(rain, snow, sleet, freezing rain) shares of the precipitation reaching the ground; they sum to 1.
 
-    rate: mm/h; omega: 850-mb vertical velocity (Pa/s); flags: the GEFS members' (rain, snow, sleet, freezing rain)
-    frequencies, or None."""
+    rate: mm/h; omega: 850-mb vertical velocity (Pa/s)."""
     re, eme, tw2, t2 = c["re"], c["eme"], c["tw2"], c["t2"]
     me = eme + np.maximum(np.maximum(c["me"] - eme, 0) - dynamic_cooling(rate, omega), 0)
     # No melting layer over a sub-freezing surface: ice-initiated. Eight pressure levels cannot resolve the shallow
@@ -178,15 +188,9 @@ def type_shares(c, rate=0.0, omega=0.0, flags=None):
     liquid = np.maximum(-2.1 * re + 0.2 * me + 458, 0) * np.minimum(me / 5, 1)
     total = np.maximum(snow + sleet + liquid, 1e-9)
     s, p, l = i * snow / total, i * sleet / total, i * liquid / total + (1 - i)
-    # Freezing rain or rain: a gradual change with surface wet-bulb, because near 32 F some places in a 0.25-degree cell are
-    # above freezing. None above a 32 F wet-bulb.
+    # Freezing rain or rain: freezes from a 32 F surface wet-bulb down, over a few tenths of a degree.
     fz = np.where(tw2 > 0, 0, l / (1 + np.exp(np.clip((tw2 - FZ_CENTER) / FZ_WIDTH, -30, 30))))
-    out = np.stack([l - fz, s, p, fz])
-    if flags is not None:
-        n = flags.sum(0)
-        w = np.where(n > 0.2, np.where(eme > 0.5, FLAG_WEIGHT_NOSE, FLAG_WEIGHT), 0)
-        out = (1 - w) * out + w * flags / np.maximum(n, 1e-9)
-    rain, s, p, fz = out
+    rain = l - fz
     rain = rain + np.where(t2 > FZRA_MAX_T2, fz, 0) + np.where(t2 > SLEET_MAX_T2, p, 0)
     fz, p = np.where(t2 > FZRA_MAX_T2, 0, fz), np.where(t2 > SLEET_MAX_T2, 0, p)
     return np.stack([rain, s, p, fz])
@@ -257,39 +261,55 @@ def slice_weights(before, now, after, n=SUBSTEPS):
     return (1 + slope[None] * x.reshape((n,) + (1,) * now.ndim)) / n
 
 
-def three_hour_step(a, b, liquid, zs, levels, before=None, after=None, flags=None, substeps=SUBSTEPS):
-    """Integrate one 3-hour step between columns a and b.
+def three_hour_step(a, b, liquid, zs, levels, before=None, after=None, substeps=SUBSTEPS):
+    """Integrate one member's 3-hour step between columns a and b.
 
-    liquid: the step's total (mm); before, after: the neighboring steps' totals; flags: GEFS type frequencies for the step.
-    Returns 2-D fields: amounts (rain, snow water, sleet, freezing rain; mm) that add up to `liquid`, snowfall with the
-    Kuchera ratio (mm of depth), snow water that accumulates (mm), and the leading type (0-3) in the first and last slice.
+    liquid: the step's total (mm); before, after: the neighboring steps' totals. Returns 2-D fields: amounts (rain, snow
+    water, sleet, freezing rain; mm) that add up to `liquid`, snowfall with the Kuchera ratio (mm of depth) and snow water
+    that accumulates (mm).
+
+    Only cells that could change phase are sliced. A column at or below freezing at every level at both ends is snow
+    throughout, and one with 2-m temperature of at least SURE_RAIN_C at both ends is rain.
     """
     shape = liquid.shape
-    idx = np.flatnonzero(liquid.ravel() > 0.02)
+    wet = liquid > 0.02
+    warmest = np.maximum(np.maximum(a["t2"], b["t2"]), np.maximum(a["t"].max(0), b["t"].max(0)))
+    sure_snow = wet & (warmest <= 0)
+    sure_rain = wet & (np.minimum(a["t2"], b["t2"]) >= SURE_RAIN_C)
+    amounts = np.zeros((4,) + shape)
+    depth, stick = np.zeros(shape), np.zeros(shape)
+    amounts[RAIN] = np.where(sure_rain | ~wet, liquid, 0)
+    if sure_snow.any():
+        m = sure_snow
+        ratio = (kuchera(warmest_low(a, zs, levels)[m]) + kuchera(warmest_low(b, zs, levels)[m])) / 2
+        amounts[SNOW][m] = stick[m] = liquid[m]
+        depth[m] = liquid[m] * ratio
+    idx = np.flatnonzero(wet & ~sure_snow & ~sure_rain)
+    if idx.size == 0:
+        return {"amounts": amounts, "snow": depth, "stick": stick}
     flat = lambda v: v.reshape(v.shape[0], -1)[:, idx] if v.ndim == 3 else v.ravel()[idx]
-    A, B, z0, total = {k: flat(a[k]) for k in STATE}, {k: flat(b[k]) for k in STATE}, flat(zs), flat(liquid)
-    fl = None if flags is None else flat(flags)
+    keys = [k for k in STATE + ("e2",) if k in a and k in b]
+    A, B, z0, total = {k: flat(a[k]) for k in keys}, {k: flat(b[k]) for k in keys}, flat(zs), flat(liquid)
     weights = slice_weights(flat(liquid if before is None else before), total, flat(liquid if after is None else after), substeps)
-    amt = np.zeros((4, idx.size))
-    depth, stick = np.zeros(idx.size), np.zeros(idx.size)
-    first = last = np.zeros(idx.size, np.uint8)
+    amt, dep, stk = np.zeros((4, idx.size)), np.zeros(idx.size), np.zeros(idx.size)
     for j in range(substeps):
-        f, mm = mix(A, B, (j + 0.5) / substeps), total * weights[j]
-        c = column(f["t2"], f["msl"], z0, f["t"], f["z"], f["q"], levels)
-        s = type_shares(c, mm * substeps / 3, f["w850"], fl)
+        w = (j + 0.5) / substeps
+        f, mm = {k: A[k] + w * (B[k] - A[k]) for k in keys}, total * weights[j]
+        c = column(f["t2"], f["msl"], z0, f["t"], f["z"], f["q"], levels, e2=f.get("e2"))
+        s = type_shares(c, mm * substeps / 3, f["w850"])
         amt += s * mm
         kept = s[SNOW] * mm * melt_efficiency(c["tw2"])
-        stick += kept
-        depth += kept * kuchera(c["tmax500"])
-        lead = np.argmax(s, axis=0).astype(np.uint8)
-        if j == 0:
-            first = lead
-        last = lead
+        stk += kept
+        dep += kept * kuchera(c["tmax500"])
+    amounts.reshape(4, -1)[:, idx] = amt
+    depth.ravel()[idx], stick.ravel()[idx] = dep, stk
+    return {"amounts": amounts, "snow": depth, "stick": stick}
 
-    def grid(v):
-        out = np.zeros(shape[0] * shape[1], v.dtype)
-        out[idx] = v
-        return out.reshape(shape)
-    amounts = np.stack([grid(v) for v in amt])
-    amounts[RAIN] += liquid * (liquid <= 0.02)          # too little to type: kept as rain so the types always add up
-    return {"amounts": amounts, "snow": grid(depth), "stick": grid(stick), "first": grid(first), "last": grid(last)}
+
+def warmest_low(c, zs, levels):
+    """Warmest temperature (degC) between the ground and 500 mb."""
+    out = c["t2"].copy()
+    for k, p in enumerate(levels):
+        if p >= 500:
+            out = np.where((c["z"][k] > zs + 2) & (p < c["msl"]), np.maximum(out, c["t"][k]), out)
+    return out
