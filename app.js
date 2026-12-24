@@ -18,10 +18,13 @@ const TYPES = [          // same order as physics.py
   { key: 'sleet', name: 'Sleet', colors: ['#f9ddcc', '#f9c5b7', '#f9aca0', '#f99f94', '#f88d85', '#f98078', '#f8766f', '#f96963', '#e0443f', '#a50f15'] },
   { key: 'fzra', name: 'Freezing rain', colors: ['#fc92ef', '#f386e9', '#eb78df', '#e36cd7', '#dc5fcf', '#d14dc3', '#c740ba', '#b524a7', '#a9119b', '#5e0881'] },
 ];
-const MIXED = { name: 'Mixed', colors: ['#d9c8f5', '#c6adf0', '#b391e8', '#9f76de', '#8b5cd1', '#7745c0', '#6431aa', '#522191', '#401376', '#2d0859'] };
+const MIXED = { name: 'Mixed', colors: ['#ffe6a8', '#ffd27a', '#ffc04d', '#ffb000', '#f59a00', '#e68200', '#cc6a00', '#b35400', '#8f3f00', '#6b2c00'] };
 const LEGEND_TYPES = [...TYPES, MIXED];
 const RATE_BINS = [0.004, 0.02, 0.04, 0.07, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5];
 const RATE_TICKS = ['Tr', '.02', '.04', '.07', '.10', '.15', '.20', '.30', '.40', '.50+'];
+// Same scales as the AIFS + AIGFS viewer: snow by its snowfall rate (Kuchera ratio), everything else by its liquid rate.
+const SNOW = 1, SNOW_RATE_BINS = [0.02, 0.1, 0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4], SNOW_RATE_TICKS = ['Tr', '.1', '.25', '.5', '.75', '1', '1.5', '2', '3', '4+'];
+const rateTicks = (t) => (t === SNOW ? SNOW_RATE_TICKS : RATE_TICKS);
 const MIXED_BELOW = 0.5;          // no single type carries half of the members' liquid: drawn as mixed
 const PRODUCTS = {
   ptype: { title: 'Precip Type & Rate', pmm: 'precip', keys: ['rain', 'swe', 'sleet', 'fzra'] },
@@ -66,7 +69,7 @@ const S = {
   overBy: { ptype: new Set(['mslp', 'hl', 'thickness']), snow: new Set(['stations']), sleet: new Set(['stations']), fzra: new Set(['stations']), precip: new Set(['stations']) },
   get over() { return this.overBy[this.product]; },
   cache: new Map(), contourCache: new Map(), requestId: 0, loading: false,
-  frame: null, grid: null, parts: null, max: 0, hours: 0, iso: {}, hl: [], point: null,
+  frame: null, grid: null, parts: null, snowfall: null, max: 0, hours: 0, iso: {}, hl: [], point: null,
 };
 const has = (name) => !!(S.frame && S.frame[name] && S.frame[name].some(Number.isFinite));
 const fmtOf = () => (S.product === 'snow' ? U.snow : U.precip);
@@ -432,7 +435,10 @@ function colorOf(v) { const p = PRODUCTS[S.product], k = Number.isFinite(v) ? bi
 // liquid, are interpolated and the largest one sets the colors. With no category at MIXED_BELOW the types are too split: mixed.
 const cat = [0, 0, 0, 0, 0];
 const leading = () => { let top = 0, sum = 0; for (let t = 0; t < 5; t++) { sum += cat[t]; if (cat[t] > cat[top]) top = t; } return cat[top] < MIXED_BELOW * sum ? 4 : top; };
-function typeColor(total) { const k = binOf(RATE_BINS, total / 3); return k < 0 ? null : LEGEND_TYPES[leading()].rgb[k]; }
+function typeColor(liquid, snowfall) {          // 3-hour amounts, inches; snow that mostly melts on landing still gets the first snow color
+  const t = leading(), k = t === SNOW ? Math.max(0, binOf(SNOW_RATE_BINS, snowfall / 3)) : binOf(RATE_BINS, liquid / 3);
+  return k < 0 ? null : LEGEND_TYPES[t].rgb[k];
+}
 let offCanvas = null;
 function drawWx() {
   const { ctx, W, H } = fit(wxCanvas);
@@ -461,7 +467,7 @@ function drawWx() {
       const v = at(grid);
       if (!(v >= min)) continue;
       let col;
-      if (parts) { for (let t = 0; t < 5; t++) cat[t] = at(parts[t]); col = typeColor(v); } else col = colorOf(v);
+      if (parts) { for (let t = 0; t < 5; t++) cat[t] = at(parts[t]); col = typeColor(v, at(S.snowfall)); } else col = colorOf(v);
       if (!col) continue;
       const o = (py * rw + px) * 4; d[o] = col[0]; d[o + 1] = col[1]; d[o + 2] = col[2]; d[o + 3] = 255;
     }
@@ -621,8 +627,8 @@ function legend() {
   const bins = (labels, colors) => '<div class="bins">' + labels.map((t, k) => `<i><b style="background:${colors[k]}"></b>${t}</i>`).join('') + '</div>';
   let html = `<b class="t">${esc(legendTitle())}</b>`;
   if (S.product === 'ptype') {
-    html += '<div class="sub">in/hr of liquid, 3-hour average, ' + STAT[S.stat] + '</div>'
-      + LEGEND_TYPES.map((t) => `<div class="rate"><span>${t.name}</span>${bins(RATE_TICKS, t.colors)}</div>`).join('');
+    html += '<div class="sub">in/hr, 3-hour average, ' + STAT[S.stat] + ' · snow as snowfall, others as liquid</div>'
+      + LEGEND_TYPES.map((t, k) => `<div class="rate"><span>${t.name}</span>${bins(rateTicks(k), t.colors)}</div>`).join('');
     html += '<div class="note">The type most members have. Mixed: most have two or more types in the 3 hours, or the members are split.</div>';
   } else {
     const part = S.windowH !== 'total' && S.hours && S.hours < S.windowH ? ` · first ${S.hours} h only` : '';
@@ -653,7 +659,8 @@ function valueText(ll) {
   if (S.product === 'ptype') {
     if (S.grid[i] < S.m.wet_in) return null;
     for (let t = 0; t < 5; t++) cat[t] = S.parts[t][i];
-    return `${LEGEND_TYPES[leading()].name} - ${U.rate(S.grid[i] / 3)} in/hr`;
+    const t = leading();
+    return `${LEGEND_TYPES[t].name} - ${t === SNOW ? `${U.rate(S.snowfall[i] / 3)} in/hr snowfall` : `${U.rate(S.grid[i] / 3)} in/hr`}`;
   }
   const v = sampleBilinear(S.grid, ll.lat, ll.lng);
   return v >= PRODUCTS[S.product].bins[0] / 2 ? `${PRODUCTS[S.product].title} - ${fmtOf()(v)} in` : null;
@@ -706,7 +713,7 @@ function about() {
     <p><b>Data:</b> NOAA's Hybrid GEFS (HGEFS) rebuilt from its members: ${c.gefs} of 31 GEFS (0.5°, 3-hourly) and ${c.ai} of 31 AI-based AIGEFS (0.25°, 6-hourly), 00/06/12/18Z to F240. NOAA posts only the HGEFS mean and spread, so the members are read from the two ensembles it pools.${S.m && !S.m.gefs_complete ? ' <b>Part of the GEFS timing data was missing for this run; AIGEFS in-between hours are straight lines there.</b>' : ''}</p>
     <p><b>Every member first:</b> each member's own sounding is typed ten times in every 3-hour step (every 18 minutes), and its own snowfall is totaled. Only then are the members combined, so a cold member's snow and a warm member's rain are never averaged into one in-between sounding.</p>
     <p><b>PMM or mean:</b> a plain mean flattens heavy bands and spreads light precipitation. The local probability-matched mean (default) keeps the mean's placement but gives it the members' own range of amounts from the surrounding ~14°. It is computed separately for every window. It does not fix a misplaced band.</p>
-    <p><b>Precip type:</b> the revised top-down Bourgouin method (Birk et al. 2021), modified: wet-bulb melting and refreezing energy from terrain up through 300 mb with a cloud-ice check. The map shows the type carrying the most of the members' liquid. <b>Mixed</b> means most members have at least two types in the 3 hours (10% or more of the liquid), or no type has half of it. Click a point for the split.</p>
+    <p><b>Precip type:</b> the revised top-down Bourgouin method (Birk et al. 2021), modified: wet-bulb melting and refreezing energy from terrain up through 300 mb with a cloud-ice check. The map shows the type carrying the most of the members' liquid. <b>Mixed</b> means most members have at least two types in the 3 hours (10% or more of the liquid), or no type has half of it. Click a point for the split. Colors and scales match the AIFS + AIGFS viewer: snow by snowfall rate (Kuchera ratio), the other types by liquid rate.</p>
     <p><b>AIGEFS in-between hours</b> follow the 3-hourly GEFS mean for frontal timing, evaporative cooling, the daily cycle and how each 6-hour total divides. Precipitation follows its trend through each step, which matters when cold air arrives as it ends (little snow) or continues behind the front (anafrontal: rain to ice or snow).</p>
     <p><b>Snowfall:</b> snow water × snow ratio × a melting factor (all of it accumulates up to a 34.7°F surface wet-bulb, none from 37.4°F). The Kuchera ratio comes from the warmest temperature below 500 mb (5:1 to 25:1). 13:1, 12:1 and 10:1 use the same accumulating snow water.</p>
     <p><b>Sleet and freezing rain</b> are inches of liquid, not sleet depth or ice accretion.</p>
@@ -742,8 +749,9 @@ async function show(idx) {
     let grid;
     if (pmm) { const fixed = S.product === 'snow' && S.slr !== 'kuchera'; grid = fixed ? other.stick.map((v) => v * S.slr) : other[p.pmm]; } else { const a = p.keys.map((key) => between(frame, other, key)); grid = a.length > 1 ? sumOf(a) : a[0]; }
     const parts = pt ? CATS.map((c) => frame[c]) : null;
+    const snowfall = pt ? (pmm ? other.snow : frame.snow.map((v, i) => Math.max(0, v - other.snow[i]))) : null;
     let max = 0; for (const v of grid) if (v > max) max = v;
-    Object.assign(S, { frame, parts, grid, max, hours, loading: false });
+    Object.assign(S, { frame, parts, snowfall, grid, max, hours, loading: false });
     banner(''); $('#timeLabel').textContent = timeText(step);
     redraw(); if (S.point) showPoint(); if (!$('#about').hidden) about();
     $('#btnPng').disabled = $('#btnGif').disabled = false; saveHash(); if (!GIF.busy) gifSync();
@@ -845,8 +853,8 @@ function sheet(ctx, W, mapH, u, drawMap, o = {}) {
     const every = label ? (b > 20 ? 1 : b > 13 ? 2 : 3) : (b > 24 ? 1 : 2);
     labels.forEach((t, k) => { if ((n - 1 - k) % every === 0) ctx.fillText(t, x + (k + 0.5) * b, y + (label ? 17 : 20)); }); ctx.textAlign = 'left';
   };
-  if (pt) { const gap = 14, sw = (w - 28 - 4 * gap) / 5; LEGEND_TYPES.forEach((t, k) => strip(14 + k * (sw + gap), sw, t.name, RATE_TICKS, t.colors)); } else strip(14, w - 28, '', binLabels(PRODUCTS[S.product]), PRODUCTS[S.product].colors);
-  line(`${pt ? 'in/hr of liquid, 3-hour average' : S.product === 'snow' ? 'inches' : 'inches of liquid'} · ${CREDIT} · NOAA/NCEP GEFS, AIGEFS · Natural Earth`, 500, 10.5, fy + FOOT - 7, muted);
+  if (pt) { const gap = 14, sw = (w - 28 - 4 * gap) / 5; LEGEND_TYPES.forEach((t, k) => strip(14 + k * (sw + gap), sw, t.name, rateTicks(k), t.colors)); } else strip(14, w - 28, '', binLabels(PRODUCTS[S.product]), PRODUCTS[S.product].colors);
+  line(`${pt ? 'in/hr, 3-hour average, snow as snowfall, others as liquid' : S.product === 'snow' ? 'inches' : 'inches of liquid'} · ${CREDIT} · NOAA/NCEP GEFS, AIGEFS · Natural Earth`, 500, 10.5, fy + FOOT - 7, muted);
   ctx.setTransform(1, 0, 0, 1, 0, 0);
 }
 const fileBase = () => `hgefs_${S.m.cycle}_${S.stat}_${S.product}${S.product === 'ptype' ? '3h' : S.windowH === 'total' ? '_total' : `${S.windowH}h`}`;
