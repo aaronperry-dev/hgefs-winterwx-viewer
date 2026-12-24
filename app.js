@@ -599,7 +599,8 @@ function recomputeHL() {
   S.hl = S.contourCache.get(ck);
 }
 let drawQueued = false;
-function redraw() {          // everything over the base map
+function redraw() {          // everything over the base map (a GIF export draws its own frames)
+  if (GIF.busy) return;
   if (drawQueued) return;
   drawQueued = true;
   requestAnimationFrame(() => { drawQueued = false; drawWx(); recomputeHL(); drawIso(); drawTags(); legend(); });
@@ -695,7 +696,7 @@ async function showPoint() {
   row('Sea-level pressure', `${U.fixed(f.msl[i], 1)} mb`); row('1000–500 mb thickness', `${U.dam(f.thk[i])} dam`);
   el.innerHTML = `<button class="x" type="button" aria-label="Close">×</button><h3>${lat.toFixed(2)}°N, ${Math.abs(lon).toFixed(2)}°W</h3><div class="sub">${timeText(f.step)}</div><table>${rows.join('')}</table>`;
   el.querySelector('.x').onclick = () => { S.point = null; el.hidden = true; };
-  el.hidden = false; $('#about').hidden = true;
+  el.hidden = false; $('#about').hidden = true; gifOpen(false);
 }
 
 // ---------------------------------------------------------------- About
@@ -709,6 +710,7 @@ function about() {
     <p><b>AIGEFS in-between hours</b> follow the 3-hourly GEFS mean for frontal timing, evaporative cooling, the daily cycle and how each 6-hour total divides. Precipitation follows its trend through each step, which matters when cold air arrives as it ends (little snow) or continues behind the front (anafrontal: rain to ice or snow).</p>
     <p><b>Snowfall:</b> snow water × snow ratio × a melting factor (all of it accumulates up to a 34.7°F surface wet-bulb, none from 37.4°F). The Kuchera ratio comes from the warmest temperature below 500 mb (5:1 to 25:1). 13:1, 12:1 and 10:1 use the same accumulating snow water.</p>
     <p><b>Sleet and freezing rain</b> are inches of liquid, not sleet depth or ice accretion.</p>
+    <p><b>GIF</b> saves the current map, product and lines as an animation for the hours you pick. The dashed frame shows what is included.</p>
     <p>Hover for the value; click a point for details. Space plays, arrow keys step, Esc closes panels.</p>
     <p>${CREDIT}. Base map: Natural Earth, GeoNames, US Census Bureau.</p>`;
   $('#about').querySelector('.x').onclick = () => { $('#about').hidden = true; };
@@ -744,7 +746,7 @@ async function show(idx) {
     Object.assign(S, { frame, parts, grid, max, hours, loading: false });
     banner(''); $('#timeLabel').textContent = timeText(step);
     redraw(); if (S.point) showPoint(); if (!$('#about').hidden) about();
-    $('#btnPng').disabled = false; saveHash();
+    $('#btnPng').disabled = $('#btnGif').disabled = false; saveHash(); if (!GIF.busy) gifSync();
     for (const j of [k + 1, k - 1, k + 2]) if (m.steps[j]) { loadFrame(m.steps[j]).catch(() => {}); if (pmm) loadPmm(m.steps[j], pt ? 3 : S.windowH === 'total' ? 0 : S.windowH).catch(() => {}); }
   } catch (err) {
     if (id !== S.requestId) return;
@@ -789,12 +791,13 @@ function setTheme(t) {
   redraw();
 }
 $('#btnTheme').onclick = () => setTheme(S.theme === 'dark' ? 'light' : 'dark');
-$('#btnAbout').onclick = () => { const a = $('#about'); if (a.hidden) { about(); $('#point').hidden = true; } a.hidden = !a.hidden; };
+$('#btnAbout').onclick = () => { const a = $('#about'); if (a.hidden) { about(); $('#point').hidden = true; gifOpen(false); } a.hidden = !a.hidden; };
 $('#legend').onclick = () => { $('#legend').classList.toggle('min'); drawLines(); };
 if (matchMedia('(max-width: 700px)').matches) $('#legend').classList.add('min');
 document.addEventListener('keydown', (e) => {
+  if (GIF.busy) { if (e.code === 'Escape') GIF.cancel = true; return; }
   if (['SELECT', 'INPUT'].includes(e.target.tagName)) return;
-  if (e.code === 'Escape') { $('#about').hidden = true; $('#point').hidden = true; S.point = null; $('#layers').open = false; }
+  if (e.code === 'Escape') { $('#about').hidden = true; $('#point').hidden = true; S.point = null; $('#layers').open = false; gifOpen(false); }
   else if (e.code === 'Space') { e.preventDefault(); play(!S.playing); }
   else if (e.code === 'ArrowRight') { play(false); show(S.stepIdx + 1); }
   else if (e.code === 'ArrowLeft') { play(false); show(S.stepIdx - 1); }
@@ -805,44 +808,171 @@ $('#layers').addEventListener('toggle', () => {          // keep the drop-down o
   if ($('#layers').open && d.getBoundingClientRect().left < 4) { d.style.left = '0'; d.style.right = 'auto'; }
 });
 
-// ---------------------------------------------------------------- PNG: the map as drawn plus a title and legend strip
-function exportPng() {
-  if (!S.frame) return;
-  const size = map.getSize(), W = Math.max(900, size.x), sc = W / size.x, mapH = Math.round(size.y * sc), pt = S.product === 'ptype', headH = 78, footH = 56;
-  const out = document.createElement('canvas'); out.width = W; out.height = headH + mapH + footH;
-  const ctx = out.getContext('2d'), dark = S.theme === 'dark', ink = dark ? '#e6eaee' : '#1a2230', muted = dark ? '#9aa6b4' : '#5b6676', o = map.getContainer().getBoundingClientRect();
-  ctx.fillStyle = dark ? '#151b23' : '#fff'; ctx.fillRect(0, 0, W, out.height);
-  ctx.save(); ctx.beginPath(); ctx.rect(0, headH, W, mapH); ctx.clip();
-  ctx.fillStyle = getComputedStyle($('#map')).backgroundColor; ctx.fillRect(0, headH, W, mapH);
-  for (const c of [...map.getPane('base').querySelectorAll('canvas'), wxCanvas, isoCanvas, ...map.getPane('bnd').querySelectorAll('canvas'), tagCanvas]) {
+// ---------------------------------------------------------------- picture for PNG and GIF: title, map, one legend row, credit
+const HEAD = 78, FOOT = 56;
+const baseCanvases = () => [...map.getPane('base').querySelectorAll('canvas')], lineCanvases = () => [...map.getPane('bnd').querySelectorAll('canvas')];
+function paint(ctx, canvases, sc) {          // map canvases at their place in the map window, times sc
+  const o = map.getContainer().getBoundingClientRect();
+  for (const c of canvases) {
     if (!c.width || c.style.display === 'none') continue;
     const r = c.getBoundingClientRect(); ctx.globalAlpha = c === wxCanvas ? S.opacity : 1;
-    ctx.drawImage(c, (r.left - o.left) * sc, headH + (r.top - o.top) * sc, r.width * sc, r.height * sc);
+    ctx.drawImage(c, (r.left - o.left) * sc, (r.top - o.top) * sc, r.width * sc, r.height * sc);
   }
-  ctx.restore(); ctx.globalAlpha = 1; ctx.textBaseline = 'alphabetic';
-  const line = (text, weight, px, y, color) => { let f = px; do { ctx.font = `${weight} ${f}px ${FONT}`; } while (ctx.measureText(text).width > W - 28 && --f > 10); ctx.fillStyle = color; ctx.fillText(text, 14, y); };
-  line(`HGEFS ${STAT[S.stat]} · ${legendTitle()}${S.product === 'snow' ? ` · ${SLR[S.slr]}` : ''}`, 700, 26, 36, ink);
-  line(`Valid ${timeText(S.frame.step)}  ·  ${$('#status').textContent}`, 500, 17, 64, muted);
+  ctx.globalAlpha = 1;
+}
+const fontSize = (ctx, text, weight, px, room) => { let f = px; do { ctx.font = `${weight} ${f}px ${FONT}`; } while (ctx.measureText(text).width > room && --f > 8); return f; };
+const sheetTitle = () => `HGEFS ${STAT[S.stat]} · ${legendTitle()}${S.product === 'snow' ? ` · ${SLR[S.slr]}` : ''}`;
+const sheetValid = (step) => `Valid ${timeText(step)}  ·  ${$('#status').textContent}`;
+// W, mapH: map size in the picture; u: scale of the title and legend; drawMap(ctx) draws the map from (0, 0); o.titlePx and o.validPx
+// fix the text sizes (so they do not jump between GIF frames) and o.progress (0-1) adds a bar under the title.
+function sheet(ctx, W, mapH, u, drawMap, o = {}) {
+  const pt = S.product === 'ptype', dark = S.theme === 'dark', ink = dark ? '#e6eaee' : '#1a2230', muted = dark ? '#9aa6b4' : '#5b6676', w = W / u, headH = Math.round(HEAD * u), footY = headH + mapH;
+  ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.globalAlpha = 1;
+  ctx.fillStyle = dark ? '#151b23' : '#fff'; ctx.fillRect(0, 0, W, footY + Math.round(FOOT * u));
+  ctx.save(); ctx.translate(0, headH); ctx.beginPath(); ctx.rect(0, 0, W, mapH); ctx.clip(); drawMap(ctx); ctx.restore();
+  ctx.scale(u, u); ctx.textBaseline = 'alphabetic'; ctx.textAlign = 'left';
+  const line = (text, weight, px, y, color, fixed) => { ctx.font = `${weight} ${fixed || fontSize(ctx, text, weight, px, w - 28)}px ${FONT}`; ctx.fillStyle = color; ctx.fillText(text, 14, y); };
+  line(sheetTitle(), 700, 26, 36, ink, o.titlePx);
+  line(sheetValid(S.frame.step), 500, 17, 64, muted, o.validPx);
+  if (o.progress !== undefined) { ctx.fillStyle = dark ? '#3a4655' : '#dde3ea'; ctx.fillRect(0, HEAD - 4, w, 4); ctx.fillStyle = '#2b6cb0'; ctx.fillRect(0, HEAD - 4, w * o.progress, 4); }
   // one legend row across the full width: the five types side by side, or one ramp
-  const fy = headH + mapH, strip = (x, w, label, labels, colors) => {
-    const n = colors.length, b = w / n;
+  const fy = footY / u, strip = (x, sw, label, labels, colors) => {
+    const n = colors.length, b = sw / n;
     let y = fy + 6;
     if (label) { ctx.font = `600 11px ${FONT}`; ctx.fillStyle = ink; ctx.textAlign = 'left'; ctx.fillText(label, x, y + 7); y += 11; }
     colors.forEach((c, k) => { ctx.fillStyle = c; ctx.fillRect(x + k * b, y, b + 0.5, 9); });
     ctx.font = `500 ${label ? 8 : 10}px ${FONT}`; ctx.fillStyle = muted; ctx.textAlign = 'center';
-    labels.forEach((t, k) => { if (b > 20 || k % 2 === 1) ctx.fillText(t, x + (k + 0.5) * b, y + (label ? 17 : 20)); }); ctx.textAlign = 'left';
+    const every = label ? (b > 20 ? 1 : b > 13 ? 2 : 3) : (b > 24 ? 1 : 2);
+    labels.forEach((t, k) => { if ((n - 1 - k) % every === 0) ctx.fillText(t, x + (k + 0.5) * b, y + (label ? 17 : 20)); }); ctx.textAlign = 'left';
   };
-  if (pt) { const gap = 14, w = (W - 28 - 4 * gap) / 5; LEGEND_TYPES.forEach((t, k) => strip(14 + k * (w + gap), w, t.name, RATE_TICKS, t.colors)); } else strip(14, W - 28, '', binLabels(PRODUCTS[S.product]), PRODUCTS[S.product].colors);
-  line(`${pt ? 'in/hr of liquid, 3-hour average' : S.product === 'snow' ? 'inches' : 'inches of liquid'} · ${CREDIT} · NOAA/NCEP GEFS, AIGEFS · Natural Earth`, 500, 10.5, out.height - 7, muted);
-  const a = document.createElement('a');
-  a.download = `hgefs_${S.m.cycle}_${S.stat}_${S.product}${pt ? '3h' : S.windowH === 'total' ? '_total' : `${S.windowH}h`}_f${pad3(S.frame.step)}.png`;
-  a.href = out.toDataURL('image/png'); a.click();
+  if (pt) { const gap = 14, sw = (w - 28 - 4 * gap) / 5; LEGEND_TYPES.forEach((t, k) => strip(14 + k * (sw + gap), sw, t.name, RATE_TICKS, t.colors)); } else strip(14, w - 28, '', binLabels(PRODUCTS[S.product]), PRODUCTS[S.product].colors);
+  line(`${pt ? 'in/hr of liquid, 3-hour average' : S.product === 'snow' ? 'inches' : 'inches of liquid'} · ${CREDIT} · NOAA/NCEP GEFS, AIGEFS · Natural Earth`, 500, 10.5, fy + FOOT - 7, muted);
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+}
+const fileBase = () => `hgefs_${S.m.cycle}_${S.stat}_${S.product}${S.product === 'ptype' ? '3h' : S.windowH === 'total' ? '_total' : `${S.windowH}h`}`;
+function save(url, name) { const a = document.createElement('a'); a.download = name; a.href = url; a.click(); }
+function exportPng() {
+  if (!S.frame) return;
+  const size = map.getSize(), W = Math.max(900, size.x), sc = W / size.x, mapH = Math.round(size.y * sc);
+  const out = document.createElement('canvas'); out.width = W; out.height = HEAD + mapH + FOOT;
+  sheet(out.getContext('2d'), W, mapH, 1, (ctx) => {
+    ctx.fillStyle = getComputedStyle($('#map')).backgroundColor; ctx.fillRect(0, 0, W, mapH);
+    paint(ctx, [...baseCanvases(), wxCanvas, isoCanvas, ...lineCanvases(), tagCanvas], sc);
+  });
+  save(out.toDataURL('image/png'), `${fileBase()}_f${pad3(S.frame.step)}.png`);
 }
 $('#btnPng').onclick = exportPng;
 
+// ---------------------------------------------------------------- animated GIF
+// The map is resized to the picture's own size while the GIF is made (behind the progress panel), so a phone and a desktop give the
+// same picture. The base map, borders and names are drawn once; each frame draws only the forecast. Encoder: gif.js.
+const GIF = { busy: false, cancel: false, url: null, file: null };
+const GIF_SHAPES = { '4:3': 4 / 3, '5:4': 5 / 4, '16:9': 16 / 9, '1:1': 1, '4:5': 4 / 5, '9:16': 9 / 16 };
+const GIF_LIMIT = 10e6;          // bytes; above it the next, slightly less exact, setting is tried
+const GIF_LADDER = [{ maxColors: 255, tolerance: 0 }, { maxColors: 255, tolerance: 3 }, { maxColors: 160, tolerance: 7 }];
+const gifTick = () => new Promise((ok) => setTimeout(ok, 0));
+function gifOptions() {
+  const v = (id) => $(id).value, a = +v('#gifFrom'), b = +v('#gifTo'), every = +v('#gifEvery') / 3, list = [];
+  for (let k = Math.min(a, b); k <= Math.max(a, b); k += every) list.push(k);
+  return { list, delay: +v('#gifSpeed'), W: +v('#gifSize'), ratio: GIF_SHAPES[v('#gifShape')] };
+}
+function gifGeom(o) {          // picture size, and the centered part of the map on screen that goes into it
+  const size = map.getSize(), W = o.W, u = Math.max(1, W / 960), head = Math.round(HEAD * u), foot = Math.round(FOOT * u), H = Math.round(W / o.ratio), mapH = H - head - foot, a = W / mapH;
+  const cw = Math.min(size.x, size.y * a);
+  return { W, H, u, mapH, cw, ch: cw / a, x: (size.x - cw) / 2, y: (size.y - cw / a) / 2 };
+}
+function gifSync() {
+  const open = !$('#gif').hidden, box = $('#gifCrop');
+  box.hidden = !open || GIF.busy;
+  if (!open || !S.m) return;
+  const o = gifOptions(), g = gifGeom(o), n = o.list.length;
+  Object.assign(box.style, { left: `${g.x}px`, top: `${g.y}px`, width: `${g.cw}px`, height: `${g.ch}px` });
+  $('#gifSum').textContent = n < 2 ? 'Pick at least two hours.' : `${n} frames · ${g.W} × ${g.H} px · ${((n * o.delay + 1500) / 1000).toFixed(1)} s loop`;
+  $('#gifMake').disabled = n < 2 || !S.frame;
+}
+function gifOpen(on) {
+  $('#gif').hidden = !on;
+  if (on && S.m) {
+    $('#about').hidden = true; $('#point').hidden = true; S.point = null;
+    const a = $('#gifFrom'), b = $('#gifTo');
+    if (!a.options.length) {
+      a.innerHTML = b.innerHTML = S.m.steps.map((s, k) => `<option value="${k}"></option>`).join('');
+      a.value = String(Math.min(S.stepIdx, S.m.steps.length - 2)); b.value = String(Math.min(+a.value + 24, S.m.steps.length - 1));
+    }
+    for (const e of [a, b]) for (const op of e.options) op.textContent = timeText(S.m.steps[+op.value]);          // follows the UTC setting
+  }
+  gifSync();
+}
+function gifProgress(part, text) { $('#gifBar').style.width = `${Math.round(100 * part)}%`; $('#gifText').textContent = text; }
+async function makeGif() {
+  if (GIF.busy || !S.m) return;
+  const o = gifOptions(), g = gifGeom(o), el = map.getContainer(), keep = { k: S.stepIdx, c: map.getCenter(), z: map.getZoom(), css: el.style.cssText, legend: $('#legend').style.display, bounds: map.options.maxBounds };
+  const opts = Object.fromEntries(['zoomSnap', 'minZoom', 'maxZoom'].map((k) => [k, map.options[k]]));
+  const check = () => { if (GIF.cancel) throw Error('cancelled'); };
+  const baseDrawn = async () => { for (let i = 0; i < 200 && BM.pending(); i++) await new Promise((ok) => setTimeout(ok, 20)); };
+  let gif = null, error = '';
+  play(false); GIF.busy = true; GIF.cancel = false; gifSync();
+  $('#gif').hidden = true; $('#tip').hidden = true; $('#layers').open = false; $('#gifBusy').hidden = false; $('main').classList.add('exporting');
+  gifProgress(0, 'Drawing the map…');
+  try {
+    $('#legend').style.display = 'none';          // drawn under the map instead, so it hides nothing
+    Object.assign(map.options, { zoomSnap: 0, minZoom: 0, maxZoom: 14 }); map.setMaxBounds(null);
+    Object.assign(el.style, { inset: 'auto', left: 0, top: 0, width: `${g.W}px`, height: `${g.mapH}px` });
+    map.invalidateSize({ animate: false, pan: false });
+    map.setView(keep.c, keep.z + Math.log2(g.W / g.cw), { animate: false });
+    await baseDrawn();
+    const layer = (canvases, fill) => { const c = document.createElement('canvas'); c.width = g.W; c.height = g.mapH; const x = c.getContext('2d'); if (fill) { x.fillStyle = fill; x.fillRect(0, 0, g.W, g.mapH); } paint(x, canvases, 1); return c; };
+    const base = layer(baseCanvases(), getComputedStyle(el).backgroundColor), lines = layer(lineCanvases());
+    const pic = $('#gifLive'), ctx = pic.getContext('2d', { willReadFrequently: true }); pic.width = g.W; pic.height = g.H;
+    const room = g.W / g.u - 28, titlePx = Math.min(...o.list.map((k) => { S.stepIdx = k; return fontSize(ctx, sheetTitle(), 700, 26, room); })), validPx = Math.min(...o.list.map((k) => fontSize(ctx, sheetValid(S.m.steps[k]), 500, 17, room)));
+    gif = MapGif.createGif(g.W, g.H, { loop: 0, comment: `${sheetTitle()} | ${$('#status').textContent} | ${CREDIT}` });
+    const t0 = performance.now(), n = o.list.length;
+    for (let i = 0; i < n; i++) {
+      check();
+      const k = o.list[i], left = i > 2 ? Math.round((performance.now() - t0) / i * (n - i) / 1000) : 0;
+      gifProgress(0.9 * i / n, `Frame ${i + 1} of ${n}${left > 2 ? ` · about ${left} s left` : ''}`);
+      for (let t = 0; t < 3; t++) { await show(k); if (S.frame && S.frame.step === S.m.steps[k] && !S.loading) break; if (t === 2) throw Error(`could not load F${pad3(S.m.steps[k])}`); }
+      check();
+      drawWx(); drawLines();
+      sheet(ctx, g.W, g.mapH, g.u, (x) => { x.drawImage(base, 0, 0); paint(x, [wxCanvas, isoCanvas], 1); x.drawImage(lines, 0, 0); paint(x, [tagCanvas], 1); }, { titlePx, validPx, progress: (i + 1) / n });
+      gif.addFrame(ctx.getImageData(0, 0, g.W, g.H).data, o.delay + (i === n - 1 ? 1500 : 0));
+      await gifTick();
+    }
+    let bytes = null, used = 0;
+    for (; used < GIF_LADDER.length; used++) {
+      check(); gifProgress(0.9 + 0.03 * used, used ? 'Making the file smaller…' : 'Compressing…'); await gifTick(); await gifTick();
+      bytes = gif.finish(GIF_LADDER[used]);
+      if (bytes.length <= GIF_LIMIT) break;
+    }
+    if (GIF.url) URL.revokeObjectURL(GIF.url);
+    const name = `${fileBase()}_f${pad3(S.m.steps[o.list[0]])}-f${pad3(S.m.steps[o.list[n - 1]])}.gif`;
+    GIF.file = new File([bytes], name, { type: 'image/gif' }); GIF.url = URL.createObjectURL(GIF.file);
+    $('#gifPreview').src = GIF.url;
+    $('#gifMeta').textContent = `${n} frames · ${g.W} × ${g.H} px · ${bytes.length >= 1e6 ? `${(bytes.length / 1e6).toFixed(1)} MB` : `${Math.round(bytes.length / 1e3)} KB`}${used ? ' · fine detail reduced to keep the file small' : ''}`;
+    $('#gifShare').hidden = !(navigator.canShare && navigator.canShare({ files: [GIF.file] }));
+    $('#gifDone').hidden = false;
+  } catch (err) { error = err.message; } finally {
+    if (gif) gif.dispose();
+    el.style.cssText = keep.css; Object.assign(map.options, opts); $('#legend').style.display = keep.legend;
+    map.invalidateSize({ animate: false, pan: false }); map.setView(keep.c, keep.z, { animate: false }); map.setMaxBounds(keep.bounds);
+    $('main').classList.remove('exporting'); $('#gifBusy').hidden = true; $('#gif').hidden = false;
+    GIF.busy = false;
+    await show(keep.k); redraw(); gifSync();
+    if (error && error !== 'cancelled') $('#gifSum').textContent = `The GIF could not be made: ${error}.`;
+  }
+}
+$('#btnGif').onclick = () => gifOpen($('#gif').hidden);
+$('#gifClose').onclick = () => gifOpen(false);
+$('#gifMake').onclick = makeGif;
+$('#gifCancel').onclick = () => { GIF.cancel = true; $('#gifText').textContent = 'Cancelling…'; };
+$('#gifSave').onclick = () => save(GIF.url, GIF.file.name);
+$('#gifShare').onclick = () => navigator.share({ files: [GIF.file], title: 'HGEFS animation' }).catch(() => {});
+for (const id of ['#gifFrom', '#gifTo', '#gifEvery', '#gifSpeed', '#gifShape', '#gifSize']) $(id).onchange = gifSync;
+map.on('resize', gifSync);
+
 // ---------------------------------------------------------------- shareable link
 function saveHash() {
-  if (!S.m) return;
+  if (!S.m || GIF.busy) return;
   const c = map.getCenter();
   history.replaceState(null, '', '#' + new URLSearchParams({ product: S.product, stat: S.stat, window: String(S.windowH), slr: S.slr, hour: String(S.m.steps[S.stepIdx]), lat: c.lat.toFixed(2), lon: c.lng.toFixed(2), zoom: String(map.getZoom()) }));
 }

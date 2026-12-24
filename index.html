@@ -55,6 +55,7 @@
     <label><input type="checkbox" id="chkUtc"> Times in UTC</label>
   </div></details>
   <button id="btnPng" type="button" disabled>PNG</button>
+  <button id="btnGif" type="button" disabled>GIF</button>
   <button id="btnTheme" type="button">Dark</button>
   <button id="btnAbout" type="button">About</button>
 </header>
@@ -64,6 +65,20 @@
   <div id="tip" hidden></div>
   <aside id="point" hidden></aside>
   <aside id="about" hidden></aside>
+  <div id="gifCrop" hidden></div>
+  <aside id="gif" role="dialog" aria-label="Animated GIF" hidden>
+    <button class="x" id="gifClose" type="button" aria-label="Close">&times;</button><h3>Animated GIF</h3>
+    <label>From <select id="gifFrom"></select></label>
+    <label>To <select id="gifTo"></select></label>
+    <label>Every <select id="gifEvery"><option value="3">3 hours</option><option value="6">6 hours</option><option value="12">12 hours</option><option value="24">24 hours</option></select></label>
+    <label>Speed <select id="gifSpeed"><option value="800">Slow</option><option value="500" selected>Normal</option><option value="250">Fast</option></select></label>
+    <label>Shape <select id="gifShape"><option value="4:3">4:3</option><option value="5:4">5:4</option><option value="16:9">16:9 (wide)</option><option value="1:1">1:1 (square)</option><option value="4:5">4:5 (portrait)</option><option value="9:16">9:16 (phone)</option></select></label>
+    <label>Size <select id="gifSize"><option value="640">Small (640 px wide)</option><option value="960" selected>Medium (960 px)</option><option value="1280">Large (1280 px)</option></select></label>
+    <p id="gifSum" aria-live="polite"></p>
+    <button id="gifMake" type="button">Make GIF</button>
+    <div id="gifDone" hidden><img id="gifPreview" alt="Preview of the animated GIF"><p id="gifMeta"></p><div class="row"><button id="gifSave" type="button">Download</button><button id="gifShare" type="button" hidden>Share</button></div></div>
+  </aside>
+  <div id="gifBusy" role="alertdialog" aria-label="Making the GIF" hidden><canvas id="gifLive"></canvas><div class="bar"><i id="gifBar"></i></div><p id="gifText" aria-live="polite"></p><button id="gifCancel" type="button">Cancel</button></div>
   <div id="banner" hidden></div>
 </main>
 <footer>
@@ -77,6 +92,7 @@
 <script src="fflate.js"></script>
 <script src="basemap.js"></script>
 <script src="map-annotations.js"></script>
+<script src="gif.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

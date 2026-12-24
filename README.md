@@ -46,6 +46,10 @@ Not in the paper: the unclipped scores are normalized into shares that add up to
 - **Snowfall.** Snow water × ratio × melting factor, per slice and member. The factor is 1 up to a 34.7°F surface wet-bulb and 0 from 37.4°F. **Kuchera** is limited to 5:1–25:1. **13:1, 12:1 and 10:1** use the same accumulating snow water.
 - **Sleet and freezing rain** are inches of liquid, not depth or ice accretion.
 
+## Animated GIF
+
+**GIF** saves the current map, product and lines for the hours you pick, in a fixed shape (4:3, 5:4, 16:9, 1:1, 4:5 or 9:16) and size. It is made in the browser: the map is redrawn at the picture's own size, so a phone and a desktop give the same result. The encoder (`gif.js`, from ensemble-mslp) keeps exact colors with no dithering and stores only what changes between frames. Above 10 MB it steps down in fine detail.
+
 ## Limits
 
 - PMM restores amounts, not placement: a misplaced band stays misplaced, only stronger.
@@ -54,6 +58,6 @@ Not in the paper: the unclipped scores are normalized into shares that add up to
 
 ## Files
 
-`plan.py`, `shard.py`, `combine.py` (jobs), `members.py`, `hgefs_source.py` (downloads), `physics.py` (type and snowfall), `pmm.py`, `test_physics.py`, `index.html`, `app.js`, `style.css` (page), `basemap.*`, `leaflet.*`, `fflate.js`, `map-annotations.js` (shared with the other viewers), `make_terrain.py` (one-time terrain helper).
+`plan.py`, `shard.py`, `combine.py` (jobs), `members.py`, `hgefs_source.py` (downloads), `physics.py` (type and snowfall), `pmm.py`, `test_physics.py`, `index.html`, `app.js`, `gif.js`, `style.css` (page), `basemap.*`, `leaflet.*`, `fflate.js`, `map-annotations.js` (shared with the other viewers), `make_terrain.py` (one-time terrain helper).
 
 Data compiled and map created by Aaron Perry (aaronperry-dev.github.io). Licenses: `NOTICES.md`.
